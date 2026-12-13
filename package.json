@@ -1,29 +1,29 @@
 {
-    "name": "js-standby-project",
-    "version": "0.0.1",
-    "type": "module",
-    "description": "This is an example of an Apify Actor that uses Standby mode.",
-    "engines": {
-        "node": ">=22"
-    },
-    "dependencies": {
-        "apify": "^4.0.0"
-    },
-    "devDependencies": {
-        "@apify/eslint-config": "^2.0.0",
-        "eslint": "^9.29.0",
-        "eslint-config-prettier": "^10.1.5",
-        "prettier": "^3.5.3",
-        "vitest": "^5.0.0"
-    },
-    "scripts": {
-        "start": "node ./src/main.js",
-        "format": "prettier --write .",
-        "format:check": "prettier --check .",
-        "lint": "eslint",
-        "lint:fix": "eslint --fix",
-        "test": "vitest run"
-    },
-    "author": "It's not you it's me",
-    "license": "ISC"
+	"name": "auchan-catalog-actor",
+	"version": "0.1.0",
+	"type": "module",
+	"description": "Pobiera produkty z katalogu zakupy.auchan.pl do datasetu Apify",
+	"engines": {
+		"node": ">=22"
+	},
+	"dependencies": {
+		"apify": "^4.0.0"
+	},
+	"devDependencies": {
+		"@apify/eslint-config": "^2.0.0",
+		"eslint": "^9.29.0",
+		"eslint-config-prettier": "^10.1.5",
+		"prettier": "^3.5.3",
+		"vitest": "^5.0.0"
+	},
+	"scripts": {
+		"start": "node ./src/main.js",
+		"format": "prettier --write .",
+		"format:check": "prettier --check .",
+		"lint": "eslint",
+		"lint:fix": "eslint --fix",
+		"test": "vitest run"
+	},
+	"author": "Ciernie i Oset",
+	"license": "UNLICENSED"
 }

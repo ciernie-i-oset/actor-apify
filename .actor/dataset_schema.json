@@ -1,6 +1,31 @@
 {
-    "$schema": "https://apify.com/schemas/v1/dataset.ide.json",
-    "actorSpecification": 1,
-    "fields": {},
-    "views": {}
+	"$schema": "https://apify.com/schemas/v1/dataset.ide.json",
+	"actorSpecification": 1,
+	"fields": {
+		"ean": { "type": "string", "nullable": true },
+		"name": { "type": "string" },
+		"price": { "type": "number", "nullable": true },
+		"vatRate": { "type": "number", "nullable": true },
+		"externalId": { "type": "string", "nullable": true },
+		"category": { "type": "string", "nullable": true }
+	},
+	"views": {
+		"overview": {
+			"title": "Overview",
+			"transformation": {
+				"fields": ["ean", "name", "price", "vatRate", "externalId", "category"]
+			},
+			"display": {
+				"component": "table",
+				"properties": {
+					"ean": { "label": "EAN", "format": "text" },
+					"name": { "label": "Name", "format": "text" },
+					"price": { "label": "Price", "format": "number" },
+					"vatRate": { "label": "VAT %", "format": "number" },
+					"externalId": { "label": "External ID", "format": "text" },
+					"category": { "label": "Category", "format": "text" }
+				}
+			}
+		}
+	}
 }

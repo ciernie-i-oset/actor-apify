@@ -1,8 +1,28 @@
 {
-    "$schema": "https://apify.com/schemas/v1/input.ide.json",
-    "title": "Actor input",
-    "type": "object",
-    "schemaVersion": 1,
-    "properties": {},
-    "required": []
+	"$schema": "https://apify.com/schemas/v1/input.ide.json",
+	"title": "Auchan catalog input",
+	"type": "object",
+	"schemaVersion": 1,
+	"properties": {
+		"maxProducts": {
+			"title": "Max products",
+			"type": "integer",
+			"description": "Maksymalna liczba produktów do pobrania",
+			"default": 1000,
+			"minimum": 1,
+			"maximum": 5000
+		},
+		"listId": {
+			"title": "List ID",
+			"type": "string",
+			"description": "Kategoria/listId Auchan (np. 8029)",
+			"default": "8029"
+		},
+		"cacheSegmentationCode": {
+			"title": "Cache segmentation code",
+			"type": "string",
+			"description": "Parametr cacheSegmentationCode API Auchan",
+			"default": "019_DEF"
+		}
+	}
 }
