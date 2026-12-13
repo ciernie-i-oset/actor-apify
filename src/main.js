@@ -67,13 +67,21 @@ try {
 						const p = row.product ?? row;
 						if (!p?.name) continue;
 						const priceRaw = p.promoPrice?.amount ?? p.price?.amount ?? null;
+						const categoryPath = Array.isArray(p.categoryPath)
+							? p.categoryPath.filter(Boolean).map(String)
+							: [];
+						// Poziom 2 (np. „Mleko, nabiał i jaja”) — sensowna grupa w sklepie;
+						// fallback: top-level albo null.
+						const categoryName = categoryPath[1] || categoryPath[0] || null;
 						items.push({
 							ean: null,
 							name: String(p.name),
 							price: priceRaw == null ? null : Number(priceRaw),
 							vatRate: 5,
 							externalId: String(p.retailerProductId ?? p.productId ?? ''),
-							category: p.brand ?? group.type ?? null,
+							brand: p.brand ? String(p.brand) : null,
+							categoryPath,
+							category: categoryName,
 						});
 					}
 				}
@@ -119,7 +127,7 @@ try {
 								const title = String(field.title ?? field.name ?? '');
 								const content = String(field.content ?? '');
 								if (/ean|gtin/i.test(title) || /Kod EAN/i.test(content)) {
-									const match = content.replace(/<[^>]+>/g, ' ').match(/\b(\d{8}|\d{13}|\d{14})\b/);
+									const match = content.replace(/<[^>]+>/g, ' ').match(/\b(\d{14}|\d{13}|\d{8})\b/);
 									if (match) {
 										ean = match[1];
 										break;
@@ -127,9 +135,21 @@ try {
 								}
 							}
 							if (!ean) {
-								const blob = JSON.stringify(data?.bopData ?? {});
-								const match = blob.match(/Kod EAN[^0-9]{0,80}(\d{8}|\d{13}|\d{14})/);
+								const blob = JSON.stringify(data?.bopData ?? data?.product ?? {});
+								const match =
+									blob.match(/Kod EAN[^0-9]{0,80}(\d{14}|\d{13}|\d{8})/i) ||
+									blob.match(/"ean"\s*:\s*"?(\d{14}|\d{13}|\d{8})"?/i);
 								if (match) ean = match[1];
+								if (!ean) {
+									const digits = blob.match(/\b(\d{13})\b/);
+									if (digits) ean = digits[1];
+								}
+							}
+							// kategoria z PDP na wypadek braku w listingu
+							if ((!item.category || !item.categoryPath?.length) && Array.isArray(data?.product?.categoryPath)) {
+								const categoryPath = data.product.categoryPath.filter(Boolean).map(String);
+								item.categoryPath = categoryPath;
+								item.category = categoryPath[1] || categoryPath[0] || item.category || null;
 							}
 						}
 					} catch {
