@@ -68,7 +68,7 @@ try {
 						if (!p?.name) continue;
 						const priceRaw = p.promoPrice?.amount ?? p.price?.amount ?? null;
 						items.push({
-							ean: p.ean ?? p.gtin ?? p.barcode ?? null,
+							ean: null,
 							name: String(p.name),
 							price: priceRaw == null ? null : Number(priceRaw),
 							vatRate: 5,
@@ -94,11 +94,57 @@ try {
 			break;
 		}
 
+		const batch = [];
 		for (const item of result.items) {
-			await Actor.pushData(item);
+			batch.push(item);
 			collected += 1;
 			if (collected >= maxProducts) break;
 		}
+
+		// EAN jest tylko na karcie produktu (BOP), nie w listingu.
+		const withEan = await page.evaluate(async (rows) => {
+			const out = [];
+			for (const item of rows) {
+				let ean = null;
+				if (item.externalId) {
+					try {
+						const res = await fetch(
+							`/api/webproductpagews/v5/products/bop?retailerProductId=${encodeURIComponent(item.externalId)}`,
+							{ headers: { Accept: 'application/json' } },
+						);
+						if (res.ok) {
+							const data = await res.json();
+							const fields = data?.bopData?.fields ?? [];
+							for (const field of fields) {
+								const title = String(field.title ?? field.name ?? '');
+								const content = String(field.content ?? '');
+								if (/ean|gtin/i.test(title) || /Kod EAN/i.test(content)) {
+									const match = content.replace(/<[^>]+>/g, ' ').match(/\b(\d{8}|\d{13}|\d{14})\b/);
+									if (match) {
+										ean = match[1];
+										break;
+									}
+								}
+							}
+							if (!ean) {
+								const blob = JSON.stringify(data?.bopData ?? {});
+								const match = blob.match(/Kod EAN[^0-9]{0,80}(\d{8}|\d{13}|\d{14})/);
+								if (match) ean = match[1];
+							}
+						}
+					} catch {
+						/* zostaw ean null */
+					}
+				}
+				out.push({ ...item, ean });
+			}
+			return out;
+		}, batch);
+
+		for (const item of withEan) {
+			await Actor.pushData(item);
+		}
+		log.info(`EAN filled ${withEan.filter((i) => i.ean).length}/${withEan.length}`);
 
 		pages += 1;
 		log.info(`Collected ${collected}/${maxProducts} (page ${pages})`);
