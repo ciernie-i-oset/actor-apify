@@ -8,6 +8,7 @@
 			"title": "Max products",
 			"type": "integer",
 			"description": "Maksymalna liczba produktów do pobrania",
+			"editor": "number",
 			"default": 1000,
 			"minimum": 1,
 			"maximum": 5000
@@ -16,12 +17,14 @@
 			"title": "List ID",
 			"type": "string",
 			"description": "Kategoria/listId Auchan (np. 8029)",
+			"editor": "textfield",
 			"default": "8029"
 		},
 		"cacheSegmentationCode": {
 			"title": "Cache segmentation code",
 			"type": "string",
 			"description": "Parametr cacheSegmentationCode API Auchan",
+			"editor": "textfield",
 			"default": "019_DEF"
 		}
 	}
