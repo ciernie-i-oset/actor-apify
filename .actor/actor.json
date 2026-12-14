@@ -6,6 +6,9 @@
 	"description": "Pobiera produkty z zakupy.auchan.pl do datasetu (katalog dla sklepu Ciernie i Oset).",
 	"version": "0.1",
 	"buildTag": "latest",
+	"meta": {
+		"generatedBy": "Cursor Composer"
+	},
 	"usesStandbyMode": false,
 	"inputSchema": "./input_schema.json",
 	"outputSchema": "./output_schema.json",

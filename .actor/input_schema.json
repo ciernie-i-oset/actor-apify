@@ -19,6 +19,24 @@
 			"description": "UUID kategorii Auchan (domyślnie Artykuły spożywcze)",
 			"editor": "textfield",
 			"default": "e51e31a6-433c-49ce-8080-0d9e9c15e4d9"
+		},
+		"requestDelayMs": {
+			"title": "Delay between BOP requests (ms)",
+			"type": "integer",
+			"description": "Opóźnienie między requestami EAN (BOP). Za małe → WAF 405 Human Verification.",
+			"editor": "number",
+			"default": 350,
+			"minimum": 0,
+			"maximum": 5000
+		},
+		"pageDelayMs": {
+			"title": "Delay between listing pages (ms)",
+			"type": "integer",
+			"description": "Opóźnienie między stronami listingu.",
+			"editor": "number",
+			"default": 1500,
+			"minimum": 0,
+			"maximum": 30000
 		}
 	}
 }
