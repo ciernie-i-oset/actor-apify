@@ -21,24 +21,54 @@ const browser = await chromium.launch({
 	headless: true,
 	args: ['--disable-blink-features=AutomationControlled'],
 });
-const page = await browser.newPage({
-	locale: 'pl-PL',
-	userAgent:
-		'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-});
 
-async function warmSession() {
-	log.info('Open Auchan homepage (WAF / cookies)');
-	await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
-	try {
-		const accept = page.getByRole('button', { name: /Akceptuję wszystkie/i });
-		if (await accept.isVisible({ timeout: 5000 })) {
-			await accept.click({ timeout: 5000 });
+async function newPage() {
+	const p = await browser.newPage({
+		locale: 'pl-PL',
+		userAgent:
+			'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+	});
+	return p;
+}
+
+let page = await newPage();
+
+function isTransientNavError(err) {
+	const msg = String(err?.message ?? err ?? '');
+	return /ERR_NETWORK_CHANGED|ERR_CONNECTION_|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|Timeout|net::ERR_/i.test(msg);
+}
+
+async function warmSession({ maxAttempts = 5 } = {}) {
+	let lastErr = null;
+	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		try {
+			log.info(`Open Auchan homepage (WAF / cookies)${attempt > 1 ? ` attempt ${attempt}/${maxAttempts}` : ''}`);
+			await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+			try {
+				const accept = page.getByRole('button', { name: /Akceptuję wszystkie/i });
+				if (await accept.isVisible({ timeout: 5000 })) {
+					await accept.click({ timeout: 5000 });
+				}
+			} catch {
+				/* banner optional */
+			}
+			await sleep(800);
+			return;
+		} catch (err) {
+			lastErr = err;
+			if (!isTransientNavError(err) || attempt === maxAttempts) break;
+			const wait = Math.min(20_000, 1500 * 2 ** (attempt - 1));
+			log.warning(`Navigation failed (${err.message}) — retry in ${wait}ms`);
+			try {
+				await page.close();
+			} catch {
+				/* ignore */
+			}
+			page = await newPage();
+			await sleep(wait);
 		}
-	} catch {
-		/* banner optional */
 	}
-	await sleep(800);
+	throw lastErr;
 }
 
 function isWafBlock(status, body) {
