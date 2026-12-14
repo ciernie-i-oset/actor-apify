@@ -240,6 +240,13 @@ try {
 
 	log.info('Phase 1: listing only (no BOP)', { maxProducts, category, pageDelayMs, enrichEan });
 
+	// Push na bieżąco — przy abort/timeout Apify dataset nie jest pusty.
+	const pushListing = async (items) => {
+		if (!enrichEan) {
+			await Actor.pushData(items);
+		}
+	};
+
 	while (catalog.length < maxProducts && pages < 400) {
 		const result = await fetchListingWithRetry(pageToken);
 		if (!result.ok) {
@@ -251,10 +258,13 @@ try {
 			break;
 		}
 
+		const batch = [];
 		for (const item of result.items) {
 			catalog.push(item);
+			batch.push(item);
 			if (catalog.length >= maxProducts) break;
 		}
+		await pushListing(batch);
 
 		pages += 1;
 		log.info(`Listing page ${pages}: ${catalog.length}/${maxProducts}`);
@@ -279,7 +289,10 @@ try {
 
 		for (let i = 0; i < catalog.length; i++) {
 			const item = catalog[i];
-			if (!item.externalId) continue;
+			if (!item.externalId) {
+				await Actor.pushData(item);
+				continue;
+			}
 
 			const result = await fetchOneBop(item.externalId);
 			if (result.waf) {
@@ -313,6 +326,8 @@ try {
 				}
 			}
 
+			await Actor.pushData(item);
+
 			sinceCoolDown += 1;
 			if (sinceCoolDown >= coolDownEvery) {
 				log.info(`Cool-down after ${coolDownEvery} BOP calls (${filled} EAN so far)`);
@@ -329,13 +344,10 @@ try {
 		}
 		log.info(`Phase 2 done: EAN filled ${filled}/${catalog.length}`);
 	} else if (!enrichEan) {
-		log.info('enrichEan=false — skipping BOP (ean stays null)');
+		log.info('enrichEan=false — listing already pushed (ean null)');
 	}
 
-	for (const item of catalog) {
-		await Actor.pushData(item);
-	}
-	log.info(`Done. Pushed ${catalog.length} products.`);
+	log.info(`Done. Collected ${catalog.length} products.`);
 } finally {
 	await browser.close();
 }
