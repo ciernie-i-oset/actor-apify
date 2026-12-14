@@ -20,23 +20,48 @@
 			"editor": "textfield",
 			"default": "e51e31a6-433c-49ce-8080-0d9e9c15e4d9"
 		},
+		"enrichEan": {
+			"title": "Enrich EAN (BOP)",
+			"type": "boolean",
+			"description": "Po listingu dociąga EAN z kart produktu. Wyłącz, żeby szybko zaciągnąć cały katalog (ean=null).",
+			"editor": "checkbox",
+			"default": true
+		},
 		"requestDelayMs": {
 			"title": "Delay between BOP requests (ms)",
 			"type": "integer",
-			"description": "Opóźnienie między requestami EAN (BOP). Za małe → WAF 405 Human Verification.",
+			"description": "Opóźnienie między requestami EAN (BOP). Za małe → WAF 405.",
 			"editor": "number",
-			"default": 500,
+			"default": 800,
 			"minimum": 0,
-			"maximum": 5000
+			"maximum": 10000
 		},
 		"pageDelayMs": {
 			"title": "Delay between listing pages (ms)",
 			"type": "integer",
-			"description": "Opóźnienie między stronami listingu.",
+			"description": "Opóźnienie między stronami listingu (faza 1).",
 			"editor": "number",
-			"default": 2500,
+			"default": 2000,
 			"minimum": 0,
 			"maximum": 30000
+		},
+		"coolDownEvery": {
+			"title": "BOP cool-down every N requests",
+			"type": "integer",
+			"description": "Po ilu requestach BOP robić dłuższą przerwę + odświeżenie sesji.",
+			"editor": "number",
+			"default": 25,
+			"minimum": 1,
+			"maximum": 200
+		},
+		"coolDownMs": {
+			"title": "BOP cool-down duration (ms)",
+			"type": "integer",
+			"description": "Długość cool-downu (i bazowa pauza przy WAF).",
+			"editor": "number",
+			"default": 20000,
+			"minimum": 0,
+			"maximum": 180000
 		}
 	}
 }

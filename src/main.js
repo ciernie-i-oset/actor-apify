@@ -1,7 +1,10 @@
 /**
  * Auchan PL catalog → Apify dataset.
- * WAF blokuje goły fetch z datacenter — używamy Playwright i wołamy API w kontekście przeglądarki.
- * Po ~100+ szybkich requestach WAF zwraca 405 + Human Verification — stąd opóźnienia i retry sesji.
+ * WAF blokuje goły fetch z datacenter — Playwright + API w kontekście przeglądarki.
+ *
+ * Ważne: BOP (EAN) pali sesję. Dlatego:
+ * 1) najpierw sam listing (mało requestów → da się zaciągnąć tysiące),
+ * 2) dopiero potem wolne EAN z cooldownami.
  */
 import { Actor, log } from 'apify';
 import { chromium } from 'playwright';
@@ -12,8 +15,11 @@ const input = (await Actor.getInput()) ?? {};
 const maxProducts = Number(input.maxProducts ?? 1000);
 /** Domyślnie: Artykuły spożywcze. */
 const category = String(input.category ?? 'e51e31a6-433c-49ce-8080-0d9e9c15e4d9');
-const delayMs = Math.max(0, Number(input.requestDelayMs ?? 500));
-const pageDelayMs = Math.max(0, Number(input.pageDelayMs ?? 2500));
+const enrichEan = input.enrichEan !== false;
+const delayMs = Math.max(0, Number(input.requestDelayMs ?? 800));
+const pageDelayMs = Math.max(0, Number(input.pageDelayMs ?? 2000));
+const coolDownEvery = Math.max(1, Number(input.coolDownEvery ?? 25));
+const coolDownMs = Math.max(0, Number(input.coolDownMs ?? 20_000));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -23,12 +29,11 @@ const browser = await chromium.launch({
 });
 
 async function newPage() {
-	const p = await browser.newPage({
+	return browser.newPage({
 		locale: 'pl-PL',
 		userAgent:
 			'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
 	});
-	return p;
 }
 
 let page = await newPage();
@@ -75,6 +80,29 @@ function isWafBlock(status, body) {
 	if (status === 403 || status === 405 || status === 429) return true;
 	const s = String(body ?? '');
 	return /Human Verification|aws.?waf|captcha|Access Denied|empty body|invalid json/i.test(s);
+}
+
+function parseEanFromBop(data) {
+	let ean = null;
+	const fields = data?.bopData?.fields ?? [];
+	for (const field of fields) {
+		const title = String(field.title ?? field.name ?? '');
+		const content = String(field.content ?? '');
+		if (/ean|gtin/i.test(title) || /Kod EAN/i.test(content)) {
+			const match = content.replace(/<[^>]+>/g, ' ').match(/\b(\d{14}|\d{13}|\d{8})\b/);
+			if (match) return match[1];
+		}
+	}
+	const blob = JSON.stringify(data?.bopData ?? data?.product ?? {});
+	const match =
+		blob.match(/Kod EAN[^0-9]{0,80}(\d{14}|\d{13}|\d{8})/i) ||
+		blob.match(/"ean"\s*:\s*"?(\d{14}|\d{13}|\d{8})"?/i);
+	if (match) ean = match[1];
+	if (!ean) {
+		const digits = blob.match(/\b(\d{13})\b/);
+		if (digits) ean = digits[1];
+	}
+	return ean;
 }
 
 async function fetchListingPage(pageToken) {
@@ -146,7 +174,7 @@ async function fetchListingPage(pageToken) {
 	);
 }
 
-async function fetchListingWithRetry(pageToken, { maxAttempts = 4 } = {}) {
+async function fetchListingWithRetry(pageToken, { maxAttempts = 8 } = {}) {
 	let last = null;
 	for (let attempt = 1; attempt <= maxAttempts; attempt++) {
 		last = await fetchListingPage(pageToken);
@@ -154,12 +182,43 @@ async function fetchListingWithRetry(pageToken, { maxAttempts = 4 } = {}) {
 		if (!isWafBlock(last.status, last.body)) {
 			throw new Error(`Auchan API HTTP ${last.status}: ${last.body}`);
 		}
-		const wait = Math.min(30_000, 2000 * 2 ** (attempt - 1));
+		const wait = Math.min(90_000, 5000 * 2 ** (attempt - 1));
 		log.warning(`WAF/block HTTP ${last.status} on listing — refresh session (attempt ${attempt}/${maxAttempts}, wait ${wait}ms)`);
 		await warmSession();
 		await sleep(wait);
 	}
 	return last;
+}
+
+/** Jedno BOP w kontekście przeglądarki — wynik: { ean, waf, categoryPath?, category? } */
+async function fetchOneBop(externalId) {
+	return page.evaluate(async (id) => {
+		try {
+			const res = await fetch(
+				`/api/webproductpagews/v5/products/bop?retailerProductId=${encodeURIComponent(id)}`,
+				{ headers: { Accept: 'application/json' } },
+			);
+			const text = await res.text();
+			if (
+				!res.ok &&
+				(res.status === 403 || res.status === 405 || res.status === 429 || /Human Verification/i.test(text))
+			) {
+				return { waf: true, ean: null };
+			}
+			if (!res.ok || !text?.trim() || /^\s*</.test(text) || /Human Verification/i.test(text)) {
+				return { waf: true, ean: null };
+			}
+			let data;
+			try {
+				data = JSON.parse(text);
+			} catch {
+				return { waf: true, ean: null };
+			}
+			return { waf: false, data };
+		} catch {
+			return { waf: false, ean: null };
+		}
+	}, externalId);
 }
 
 Actor.on('aborting', async () => {
@@ -175,133 +234,108 @@ Actor.on('aborting', async () => {
 try {
 	await warmSession();
 
-	let collected = 0;
+	const catalog = [];
 	let pageToken = null;
 	let pages = 0;
 
-	log.info('Start Auchan catalog fetch', { maxProducts, category, delayMs, pageDelayMs });
+	log.info('Phase 1: listing only (no BOP)', { maxProducts, category, pageDelayMs, enrichEan });
 
-	while (collected < maxProducts && pages < 200) {
+	while (catalog.length < maxProducts && pages < 400) {
 		const result = await fetchListingWithRetry(pageToken);
 		if (!result.ok) {
-			log.error(`Giving up on listing after WAF retries (HTTP ${result.status}). Keeping ${collected} already pushed.`);
+			log.error(`Giving up on listing after WAF retries (HTTP ${result.status}). Have ${catalog.length} so far.`);
 			break;
 		}
 		if (!result.items.length) {
-			log.warning('Empty page — stop');
+			log.warning('Empty page — stop listing');
 			break;
 		}
 
-		const batch = [];
 		for (const item of result.items) {
-			batch.push(item);
-			collected += 1;
-			if (collected >= maxProducts) break;
+			catalog.push(item);
+			if (catalog.length >= maxProducts) break;
 		}
-
-		// EAN jest tylko na karcie produktu (BOP), nie w listingu.
-		const withEan = await page.evaluate(
-			async ({ rows, delay }) => {
-				const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-				const out = [];
-				for (const item of rows) {
-					let ean = null;
-					let blocked = false;
-					if (item.externalId) {
-						try {
-							const res = await fetch(
-								`/api/webproductpagews/v5/products/bop?retailerProductId=${encodeURIComponent(item.externalId)}`,
-								{ headers: { Accept: 'application/json' } },
-							);
-							const text = await res.text();
-							if (
-								!res.ok &&
-								(res.status === 403 ||
-									res.status === 405 ||
-									res.status === 429 ||
-									/Human Verification/i.test(text))
-							) {
-								blocked = true;
-								out.push({ ...item, ean: null, _waf: true });
-								continue;
-							}
-							if (res.ok && text && text.trim() && !/^\s*</.test(text)) {
-								let data;
-								try {
-									data = JSON.parse(text);
-								} catch {
-									out.push({ ...item, ean: null, _waf: true });
-									if (delay > 0) await wait(delay);
-									continue;
-								}
-								const fields = data?.bopData?.fields ?? [];
-								for (const field of fields) {
-									const title = String(field.title ?? field.name ?? '');
-									const content = String(field.content ?? '');
-									if (/ean|gtin/i.test(title) || /Kod EAN/i.test(content)) {
-										const match = content.replace(/<[^>]+>/g, ' ').match(/\b(\d{14}|\d{13}|\d{8})\b/);
-										if (match) {
-											ean = match[1];
-											break;
-										}
-									}
-								}
-								if (!ean) {
-									const blob = JSON.stringify(data?.bopData ?? data?.product ?? {});
-									const match =
-										blob.match(/Kod EAN[^0-9]{0,80}(\d{14}|\d{13}|\d{8})/i) ||
-										blob.match(/"ean"\s*:\s*"?(\d{14}|\d{13}|\d{8})"?/i);
-									if (match) ean = match[1];
-									if (!ean) {
-										const digits = blob.match(/\b(\d{13})\b/);
-										if (digits) ean = digits[1];
-									}
-								}
-								if (
-									(!item.category || !item.categoryPath?.length) &&
-									Array.isArray(data?.product?.categoryPath)
-								) {
-									const categoryPath = data.product.categoryPath.filter(Boolean).map(String);
-									item.categoryPath = categoryPath;
-									item.category = categoryPath[1] || categoryPath[0] || item.category || null;
-								}
-							}
-						} catch {
-							/* zostaw ean null */
-						}
-					}
-					out.push({ ...item, ean, _waf: blocked });
-					if (delay > 0) await wait(delay);
-				}
-				return out;
-			},
-			{ rows: batch, delay: delayMs },
-		);
-
-		const wafHits = withEan.filter((i) => i._waf).length;
-		if (wafHits > 0) {
-			log.warning(`WAF during BOP on ${wafHits}/${withEan.length} — refreshing session`);
-			await warmSession();
-			await sleep(3000);
-		}
-
-		for (const item of withEan) {
-			const { _waf, ...clean } = item;
-			await Actor.pushData(clean);
-		}
-		log.info(`EAN filled ${withEan.filter((i) => i.ean).length}/${withEan.length}`);
 
 		pages += 1;
-		log.info(`Collected ${collected}/${maxProducts} (page ${pages})`);
+		log.info(`Listing page ${pages}: ${catalog.length}/${maxProducts}`);
 		pageToken = result.nextPageToken;
 		if (!pageToken) {
-			log.info('No nextPageToken — done');
+			log.info('No nextPageToken — listing done');
 			break;
 		}
 		if (pageDelayMs > 0) await sleep(pageDelayMs);
 	}
 
-	log.info(`Done. Pushed ${collected} products.`);
+	log.info(`Phase 1 done: ${catalog.length} products`);
+
+	if (enrichEan && catalog.length) {
+		log.info('Phase 2: EAN from BOP', { delayMs, coolDownEvery, coolDownMs });
+		await warmSession();
+		await sleep(5000);
+
+		let filled = 0;
+		let sinceCoolDown = 0;
+		let consecutiveWaf = 0;
+
+		for (let i = 0; i < catalog.length; i++) {
+			const item = catalog[i];
+			if (!item.externalId) continue;
+
+			const result = await fetchOneBop(item.externalId);
+			if (result.waf) {
+				consecutiveWaf += 1;
+				const pause = Math.min(120_000, coolDownMs * Math.max(1, consecutiveWaf));
+				log.warning(`WAF on BOP #${i + 1}/${catalog.length} — cool down ${pause}ms (streak ${consecutiveWaf})`);
+				await warmSession();
+				await sleep(pause);
+				const retry = await fetchOneBop(item.externalId);
+				if (retry.waf) {
+					log.warning(`BOP still blocked for ${item.externalId} — leave ean null`);
+					consecutiveWaf += 1;
+				} else if (retry.data) {
+					consecutiveWaf = 0;
+					item.ean = parseEanFromBop(retry.data);
+					if (item.ean) filled += 1;
+					if ((!item.category || !item.categoryPath?.length) && Array.isArray(retry.data?.product?.categoryPath)) {
+						const categoryPath = retry.data.product.categoryPath.filter(Boolean).map(String);
+						item.categoryPath = categoryPath;
+						item.category = categoryPath[1] || categoryPath[0] || item.category || null;
+					}
+				}
+			} else if (result.data) {
+				consecutiveWaf = 0;
+				item.ean = parseEanFromBop(result.data);
+				if (item.ean) filled += 1;
+				if ((!item.category || !item.categoryPath?.length) && Array.isArray(result.data?.product?.categoryPath)) {
+					const categoryPath = result.data.product.categoryPath.filter(Boolean).map(String);
+					item.categoryPath = categoryPath;
+					item.category = categoryPath[1] || categoryPath[0] || item.category || null;
+				}
+			}
+
+			sinceCoolDown += 1;
+			if (sinceCoolDown >= coolDownEvery) {
+				log.info(`Cool-down after ${coolDownEvery} BOP calls (${filled} EAN so far)`);
+				await warmSession();
+				await sleep(coolDownMs);
+				sinceCoolDown = 0;
+			} else if (delayMs > 0) {
+				await sleep(delayMs);
+			}
+
+			if ((i + 1) % 50 === 0) {
+				log.info(`BOP progress ${i + 1}/${catalog.length}, EAN filled ${filled}`);
+			}
+		}
+		log.info(`Phase 2 done: EAN filled ${filled}/${catalog.length}`);
+	} else if (!enrichEan) {
+		log.info('enrichEan=false — skipping BOP (ean stays null)');
+	}
+
+	for (const item of catalog) {
+		await Actor.pushData(item);
+	}
+	log.info(`Done. Pushed ${catalog.length} products.`);
 } finally {
 	await browser.close();
 }
