@@ -25,7 +25,7 @@
 			"type": "integer",
 			"description": "Opóźnienie między requestami EAN (BOP). Za małe → WAF 405 Human Verification.",
 			"editor": "number",
-			"default": 350,
+			"default": 500,
 			"minimum": 0,
 			"maximum": 5000
 		},
@@ -34,7 +34,7 @@
 			"type": "integer",
 			"description": "Opóźnienie między stronami listingu.",
 			"editor": "number",
-			"default": 1500,
+			"default": 2500,
 			"minimum": 0,
 			"maximum": 30000
 		}

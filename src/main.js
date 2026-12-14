@@ -12,8 +12,8 @@ const input = (await Actor.getInput()) ?? {};
 const maxProducts = Number(input.maxProducts ?? 1000);
 /** Domyślnie: Artykuły spożywcze. */
 const category = String(input.category ?? 'e51e31a6-433c-49ce-8080-0d9e9c15e4d9');
-const delayMs = Math.max(0, Number(input.requestDelayMs ?? 350));
-const pageDelayMs = Math.max(0, Number(input.pageDelayMs ?? 1500));
+const delayMs = Math.max(0, Number(input.requestDelayMs ?? 500));
+const pageDelayMs = Math.max(0, Number(input.pageDelayMs ?? 2500));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -44,7 +44,7 @@ async function warmSession() {
 function isWafBlock(status, body) {
 	if (status === 403 || status === 405 || status === 429) return true;
 	const s = String(body ?? '');
-	return /Human Verification|aws.?waf|captcha|Access Denied/i.test(s);
+	return /Human Verification|aws.?waf|captcha|Access Denied|empty body|invalid json/i.test(s);
 }
 
 async function fetchListingPage(pageToken) {
@@ -63,10 +63,26 @@ async function fetchListingPage(pageToken) {
 				headers: { Accept: 'application/json' },
 			});
 			const text = await res.text();
+			const snippet = text.slice(0, 300);
 			if (!res.ok) {
-				return { ok: false, status: res.status, body: text.slice(0, 300) };
+				return { ok: false, status: res.status, body: snippet };
 			}
-			const data = JSON.parse(text);
+			if (!text || !text.trim()) {
+				return { ok: false, status: res.status || 0, body: 'empty body' };
+			}
+			if (/^\s*</.test(text) || /Human Verification/i.test(text)) {
+				return { ok: false, status: res.status || 405, body: snippet };
+			}
+			let data;
+			try {
+				data = JSON.parse(text);
+			} catch (err) {
+				return {
+					ok: false,
+					status: res.status || 0,
+					body: `invalid json: ${String(err?.message || err)}; ${snippet}`,
+				};
+			}
 			const items = [];
 			for (const group of data.productGroups ?? []) {
 				const list = group.decoratedProducts ?? group.products ?? [];
@@ -179,8 +195,15 @@ try {
 								out.push({ ...item, ean: null, _waf: true });
 								continue;
 							}
-							if (res.ok) {
-								const data = JSON.parse(text);
+							if (res.ok && text && text.trim() && !/^\s*</.test(text)) {
+								let data;
+								try {
+									data = JSON.parse(text);
+								} catch {
+									out.push({ ...item, ean: null, _waf: true });
+									if (delay > 0) await wait(delay);
+									continue;
+								}
 								const fields = data?.bopData?.fields ?? [];
 								for (const field of fields) {
 									const title = String(field.title ?? field.name ?? '');
