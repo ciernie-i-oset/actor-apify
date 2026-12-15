@@ -15,6 +15,10 @@ const input = (await Actor.getInput()) ?? {};
 const maxProducts = Number(input.maxProducts ?? 1000);
 /** Domyślnie: Artykuły spożywcze. */
 const category = String(input.category ?? 'e51e31a6-433c-49ce-8080-0d9e9c15e4d9');
+/** Wybrane retailerProductId z URL (np. 00638451) — pomija listing kategorii. */
+const productIds = Array.isArray(input.productIds)
+	? [...new Set(input.productIds.map((id) => String(id).trim()).filter(Boolean))]
+	: [];
 const enrichEan = input.enrichEan !== false;
 const delayMs = Math.max(0, Number(input.requestDelayMs ?? 800));
 const pageDelayMs = Math.max(0, Number(input.pageDelayMs ?? 2000));
@@ -231,120 +235,160 @@ Actor.on('aborting', async () => {
 	await Actor.exit();
 });
 
+function itemFromBopData(externalId, data) {
+	const p = data?.product ?? {};
+	const categoryPath = Array.isArray(p.categoryPath) ? p.categoryPath.filter(Boolean).map(String) : [];
+	const priceRaw = p.promoPrice?.amount ?? p.price?.amount ?? null;
+	return {
+		ean: parseEanFromBop(data),
+		name: p.name ? String(p.name) : null,
+		price: priceRaw == null ? null : Number(priceRaw),
+		vatRate: 5,
+		externalId: String(externalId),
+		brand: p.brand ? String(p.brand) : null,
+		categoryPath,
+		category: categoryPath[1] || categoryPath[0] || null,
+	};
+}
+
+async function enrichAndPush(catalog) {
+	if (!catalog.length) return 0;
+	log.info('EAN from BOP', { count: catalog.length, delayMs, coolDownEvery, coolDownMs });
+	await warmSession();
+	await sleep(2000);
+
+	let filled = 0;
+	let sinceCoolDown = 0;
+	let consecutiveWaf = 0;
+
+	for (let i = 0; i < catalog.length; i++) {
+		const item = catalog[i];
+		if (!item.externalId) {
+			await Actor.pushData(item);
+			continue;
+		}
+
+		const applyBop = (data) => {
+			const enriched = itemFromBopData(item.externalId, data);
+			item.ean = enriched.ean ?? item.ean;
+			if (enriched.name) item.name = enriched.name;
+			if (enriched.price != null) item.price = enriched.price;
+			if (enriched.brand) item.brand = enriched.brand;
+			if (enriched.categoryPath?.length) {
+				item.categoryPath = enriched.categoryPath;
+				item.category = enriched.category;
+			}
+			if (item.ean) filled += 1;
+		};
+
+		const result = await fetchOneBop(item.externalId);
+		if (result.waf) {
+			consecutiveWaf += 1;
+			const pause = Math.min(120_000, coolDownMs * Math.max(1, consecutiveWaf));
+			log.warning(`WAF on BOP #${i + 1}/${catalog.length} — cool down ${pause}ms (streak ${consecutiveWaf})`);
+			await warmSession();
+			await sleep(pause);
+			const retry = await fetchOneBop(item.externalId);
+			if (retry.waf) {
+				log.warning(`BOP still blocked for ${item.externalId} — leave ean null`);
+				consecutiveWaf += 1;
+			} else if (retry.data) {
+				consecutiveWaf = 0;
+				applyBop(retry.data);
+			}
+		} else if (result.data) {
+			consecutiveWaf = 0;
+			applyBop(result.data);
+		}
+
+		await Actor.pushData(item);
+
+		sinceCoolDown += 1;
+		if (sinceCoolDown >= coolDownEvery) {
+			log.info(`Cool-down after ${coolDownEvery} BOP calls (${filled} EAN so far)`);
+			await warmSession();
+			await sleep(coolDownMs);
+			sinceCoolDown = 0;
+		} else if (delayMs > 0) {
+			await sleep(delayMs);
+		}
+
+		if ((i + 1) % 50 === 0) {
+			log.info(`BOP progress ${i + 1}/${catalog.length}, EAN filled ${filled}`);
+		}
+	}
+	log.info(`BOP done: EAN filled ${filled}/${catalog.length}`);
+	return filled;
+}
+
 try {
 	await warmSession();
 
 	const catalog = [];
-	let pageToken = null;
-	let pages = 0;
 
-	log.info('Phase 1: listing only (no BOP)', { maxProducts, category, pageDelayMs, enrichEan });
-
-	// Push na bieżąco — przy abort/timeout Apify dataset nie jest pusty.
-	const pushListing = async (items) => {
-		if (!enrichEan) {
-			await Actor.pushData(items);
+	if (productIds.length) {
+		log.info('Selected products mode', { productIds: productIds.length });
+		for (const id of productIds) {
+			catalog.push({
+				ean: null,
+				name: null,
+				price: null,
+				vatRate: 5,
+				externalId: id,
+				brand: null,
+				categoryPath: [],
+				category: null,
+			});
 		}
-	};
+		await enrichAndPush(catalog);
+	} else {
+		let pageToken = null;
+		let pages = 0;
 
-	while (catalog.length < maxProducts && pages < 400) {
-		const result = await fetchListingWithRetry(pageToken);
-		if (!result.ok) {
-			log.error(`Giving up on listing after WAF retries (HTTP ${result.status}). Have ${catalog.length} so far.`);
-			break;
-		}
-		if (!result.items.length) {
-			log.warning('Empty page — stop listing');
-			break;
-		}
+		log.info('Phase 1: listing only (no BOP)', { maxProducts, category, pageDelayMs, enrichEan });
 
-		const batch = [];
-		for (const item of result.items) {
-			catalog.push(item);
-			batch.push(item);
-			if (catalog.length >= maxProducts) break;
-		}
-		await pushListing(batch);
+		const pushListing = async (items) => {
+			if (!enrichEan) {
+				await Actor.pushData(items);
+			}
+		};
 
-		pages += 1;
-		log.info(`Listing page ${pages}: ${catalog.length}/${maxProducts}`);
-		pageToken = result.nextPageToken;
-		if (!pageToken) {
-			log.info('No nextPageToken — listing done');
-			break;
-		}
-		if (pageDelayMs > 0) await sleep(pageDelayMs);
-	}
-
-	log.info(`Phase 1 done: ${catalog.length} products`);
-
-	if (enrichEan && catalog.length) {
-		log.info('Phase 2: EAN from BOP', { delayMs, coolDownEvery, coolDownMs });
-		await warmSession();
-		await sleep(5000);
-
-		let filled = 0;
-		let sinceCoolDown = 0;
-		let consecutiveWaf = 0;
-
-		for (let i = 0; i < catalog.length; i++) {
-			const item = catalog[i];
-			if (!item.externalId) {
-				await Actor.pushData(item);
-				continue;
+		while (catalog.length < maxProducts && pages < 400) {
+			const result = await fetchListingWithRetry(pageToken);
+			if (!result.ok) {
+				log.error(`Giving up on listing after WAF retries (HTTP ${result.status}). Have ${catalog.length} so far.`);
+				break;
+			}
+			if (!result.items.length) {
+				log.warning('Empty page — stop listing');
+				break;
 			}
 
-			const result = await fetchOneBop(item.externalId);
-			if (result.waf) {
-				consecutiveWaf += 1;
-				const pause = Math.min(120_000, coolDownMs * Math.max(1, consecutiveWaf));
-				log.warning(`WAF on BOP #${i + 1}/${catalog.length} — cool down ${pause}ms (streak ${consecutiveWaf})`);
-				await warmSession();
-				await sleep(pause);
-				const retry = await fetchOneBop(item.externalId);
-				if (retry.waf) {
-					log.warning(`BOP still blocked for ${item.externalId} — leave ean null`);
-					consecutiveWaf += 1;
-				} else if (retry.data) {
-					consecutiveWaf = 0;
-					item.ean = parseEanFromBop(retry.data);
-					if (item.ean) filled += 1;
-					if ((!item.category || !item.categoryPath?.length) && Array.isArray(retry.data?.product?.categoryPath)) {
-						const categoryPath = retry.data.product.categoryPath.filter(Boolean).map(String);
-						item.categoryPath = categoryPath;
-						item.category = categoryPath[1] || categoryPath[0] || item.category || null;
-					}
-				}
-			} else if (result.data) {
-				consecutiveWaf = 0;
-				item.ean = parseEanFromBop(result.data);
-				if (item.ean) filled += 1;
-				if ((!item.category || !item.categoryPath?.length) && Array.isArray(result.data?.product?.categoryPath)) {
-					const categoryPath = result.data.product.categoryPath.filter(Boolean).map(String);
-					item.categoryPath = categoryPath;
-					item.category = categoryPath[1] || categoryPath[0] || item.category || null;
-				}
+			const batch = [];
+			for (const item of result.items) {
+				catalog.push(item);
+				batch.push(item);
+				if (catalog.length >= maxProducts) break;
 			}
+			await pushListing(batch);
 
-			await Actor.pushData(item);
-
-			sinceCoolDown += 1;
-			if (sinceCoolDown >= coolDownEvery) {
-				log.info(`Cool-down after ${coolDownEvery} BOP calls (${filled} EAN so far)`);
-				await warmSession();
-				await sleep(coolDownMs);
-				sinceCoolDown = 0;
-			} else if (delayMs > 0) {
-				await sleep(delayMs);
+			pages += 1;
+			log.info(`Listing page ${pages}: ${catalog.length}/${maxProducts}`);
+			pageToken = result.nextPageToken;
+			if (!pageToken) {
+				log.info('No nextPageToken — listing done');
+				break;
 			}
-
-			if ((i + 1) % 50 === 0) {
-				log.info(`BOP progress ${i + 1}/${catalog.length}, EAN filled ${filled}`);
-			}
+			if (pageDelayMs > 0) await sleep(pageDelayMs);
 		}
-		log.info(`Phase 2 done: EAN filled ${filled}/${catalog.length}`);
-	} else if (!enrichEan) {
-		log.info('enrichEan=false — listing already pushed (ean null)');
+
+		log.info(`Phase 1 done: ${catalog.length} products`);
+
+		if (enrichEan && catalog.length) {
+			await enrichAndPush(catalog);
+		} else if (!enrichEan) {
+			log.info('enrichEan=false — listing already pushed (ean null)');
+		}
 	}
 
 	log.info(`Done. Collected ${catalog.length} products.`);

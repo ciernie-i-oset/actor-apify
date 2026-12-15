@@ -4,10 +4,17 @@
 	"type": "object",
 	"schemaVersion": 1,
 	"properties": {
+		"productIds": {
+			"title": "Selected product IDs",
+			"type": "array",
+			"description": "Lista retailerProductId z URL Auchan (np. 00638451). Jeśli podane — pomija listing kategorii i strzela tylko po te produkty (z EAN z BOP).",
+			"editor": "stringList",
+			"prefill": ["00638451", "00638448", "00997334"]
+		},
 		"maxProducts": {
 			"title": "Max products",
 			"type": "integer",
-			"description": "Maksymalna liczba produktów do pobrania",
+			"description": "Maksymalna liczba produktów do pobrania (tylko tryb kategorii)",
 			"editor": "number",
 			"default": 1000,
 			"minimum": 1,
