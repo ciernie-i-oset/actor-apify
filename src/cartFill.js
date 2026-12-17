@@ -107,8 +107,13 @@ export async function runCartFill(input) {
 		await emailField.waitFor({ state: 'visible', timeout: 30_000 });
 		await emailField.fill(email);
 		await passwordField.fill(password);
-		const submit = page.getByRole('button', { name: /Zaloguj|Log in|Kontynuuj|Dalej|Sign in/i }).first();
-		await submit.click({ timeout: 10_000 });
+		// Przycisk na stronie Auchan to „Logowanie” (nie „Zaloguj”).
+		const submit = page.getByRole('button', { name: /Logowanie|Zaloguj|Log in|Kontynuuj|Dalej|Sign in/i }).first();
+		try {
+			await submit.click({ timeout: 15_000 });
+		} catch {
+			await page.locator('button[type="submit"], input[type="submit"]').first().click({ timeout: 10_000 });
+		}
 
 		// poczekaj na powrót do sklepu lub błąd
 		try {
