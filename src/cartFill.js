@@ -137,7 +137,21 @@ export async function runCartFill(input) {
 		if (session.status !== 200) {
 			throw new Error(`Po logowaniu koszyk niedostępny (HTTP ${session.status}): ${session.body}`);
 		}
-		log.info('Logged in — active cart OK');
+		// Odśwież SSR state — CSRF token musi pochodzić z zalogowanej sesji.
+		await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(async (err) => {
+			if (/interrupted by another navigation/i.test(String(err?.message ?? err))) {
+				await sleep(2500);
+				await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+				return;
+			}
+			throw err;
+		});
+		await sleep(1000);
+		const csrf = await readCsrfContext();
+		if (!csrf.token) {
+			throw new Error('Po logowaniu brak CSRF token w __INITIAL_STATE__');
+		}
+		log.info('Logged in — active cart OK', { csrf: true, isLoggedIn: csrf.isLoggedIn });
 	}
 
 	async function safeGoto(url, { timeout = 60_000, attempts = 3 } = {}) {
@@ -240,23 +254,69 @@ export async function runCartFill(input) {
 		}, retailerProductId);
 	}
 
+	async function readCsrfContext() {
+		return page.evaluate(() => {
+			const state = window.__INITIAL_STATE__;
+			const token = state?.session?.csrf?.token ? String(state.session.csrf.token) : null;
+			const version =
+				state?.session?.metadata?.assetVersion ||
+				state?.retailerSettings?.['theme-asset-version'] ||
+				'web';
+			return {
+				token,
+				version: String(version),
+				isLoggedIn: Boolean(state?.session?.isLoggedIn),
+			};
+		});
+	}
+
 	async function applyQuantities(lines) {
-		return page.evaluate(async (payload) => {
-			const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
-				method: 'POST',
-				credentials: 'include',
-				headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-				body: JSON.stringify(payload),
-			});
-			const text = await res.text();
-			let data = null;
-			try {
-				data = text ? JSON.parse(text) : null;
-			} catch {
-				data = { raw: text.slice(0, 500) };
-			}
-			return { status: res.status, ok: res.ok, data };
-		}, lines);
+		// Auchan SPA: POST wymaga X-CSRF-TOKEN + ecom-request-source (inaczej 403 ecom-csrf-failure).
+		let ctx = await readCsrfContext();
+		if (!ctx.token || !ctx.isLoggedIn) {
+			await ensureShopOrigin();
+			await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 });
+			await sleep(1000);
+			ctx = await readCsrfContext();
+		}
+		if (!ctx.token) {
+			return { status: 0, ok: false, data: { error: 'Brak CSRF token w __INITIAL_STATE__' } };
+		}
+		const body = lines.map((line) => ({
+			productId: line.productId,
+			quantity: { quantityInBasket: Number(line.quantity) || 1 },
+		}));
+		return page.evaluate(
+			async ({ payload, token, version }) => {
+				const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
+					method: 'POST',
+					credentials: 'same-origin',
+					headers: {
+						Accept: 'application/json',
+						'Content-Type': 'application/json',
+						'X-CSRF-TOKEN': token,
+						'x-csrf-token': token,
+						'ecom-request-source': 'web',
+						'ecom-request-source-version': version,
+					},
+					body: JSON.stringify(payload),
+				});
+				const text = await res.text();
+				let data = null;
+				try {
+					data = text ? JSON.parse(text) : null;
+				} catch {
+					data = { raw: text.slice(0, 500) };
+				}
+				return {
+					status: res.status,
+					ok: res.ok,
+					data,
+					csrfFailure: res.headers.get('ecom-csrf-failure'),
+				};
+			},
+			{ payload: body, token: ctx.token, version: ctx.version },
+		);
 	}
 
 	async function readCart() {
