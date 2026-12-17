@@ -7,7 +7,7 @@
 	"version": "0.1",
 	"buildTag": "latest",
 	"meta": {
-		"generatedBy": "Cursor Composer"
+		"generatedBy": "Cursor Composer with Auto"
 	},
 	"usesStandbyMode": false,
 	"inputSchema": "./input_schema.json",

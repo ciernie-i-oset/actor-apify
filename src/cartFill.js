@@ -138,17 +138,45 @@ export async function runCartFill(input) {
 		log.info('Logged in — active cart OK');
 	}
 
+	async function safeGoto(url, { timeout = 60_000, attempts = 3 } = {}) {
+		let lastErr = null;
+		for (let i = 1; i <= attempts; i++) {
+			try {
+				await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
+				// Po logowaniu IdP czasem jeszcze redirectuje — poczekaj na spokój.
+				await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+				await sleep(800);
+				if (/konto\.auchan\.pl|authorization|RemoteAccess/i.test(page.url())) {
+					await sleep(2000);
+					continue;
+				}
+				return;
+			} catch (err) {
+				lastErr = err;
+				const msg = String(err?.message ?? err);
+				if (/interrupted by another navigation/i.test(msg) && i < attempts) {
+					log.warning(`Navigation interrupted — wait & retry (${i}/${attempts})`);
+					await sleep(2000);
+					continue;
+				}
+				if (i < attempts && isTransientNavError(err)) {
+					await sleep(1500 * i);
+					continue;
+				}
+				throw err;
+			}
+		}
+		throw lastErr;
+	}
+
 	async function preferCollection() {
 		log.info('Prefer click & collect (CUSTOMER_COLLECTION)', {
 			propositionId: COLLECTION_PROPOSITION_ID,
 			pickupStoreQuery: pickupStoreQuery || null,
 		});
-		// Próba UI: strona dostawy / odbioru — nie blokuje fillu gdy się nie uda
+		// Całość opcjonalna — błąd tu NIE może zabić fillu (wcześniej goto poza try/catch).
 		try {
-			await page.goto('https://zakupy.auchan.pl/checkout/delivery', {
-				waitUntil: 'domcontentloaded',
-				timeout: 45_000,
-			});
+			await safeGoto('https://zakupy.auchan.pl/checkout/delivery', { timeout: 45_000 });
 			const collection = page.getByRole('button', { name: /Odbiór|Click.?collect|Odbierz/i }).first();
 			if (await collection.isVisible({ timeout: 8000 })) {
 				await collection.click({ timeout: 8000 });
@@ -165,10 +193,15 @@ export async function runCartFill(input) {
 					}
 				}
 			}
+			await safeGoto('https://zakupy.auchan.pl/');
 		} catch (err) {
-			log.warning(`Nie ustawiono punktu odbioru automatycznie (${err.message}). Ustaw raz ręcznie na koncie.`);
+			log.warning(`Nie ustawiono punktu odbioru automatycznie (${err.message}). Kontynuuję fill.`);
+			try {
+				await safeGoto('https://zakupy.auchan.pl/');
+			} catch (navErr) {
+				log.warning(`Powrót na sklep po preferCollection: ${navErr.message}`);
+			}
 		}
-		await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
 	}
 
 	async function resolveProduct(retailerProductId) {
