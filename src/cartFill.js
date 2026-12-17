@@ -88,28 +88,97 @@ export async function runCartFill(input) {
 		throw lastErr;
 	}
 
-	async function login() {
-		log.info('Login to Auchan account');
-		// Wejście w flow logowania z poziomu sklepu
-		const loginLink = page.getByRole('link', { name: /Zaloguj|Moje konto|Zaloguj się/i }).first();
+	async function clickIfVisible(locator, timeout = 3000) {
 		try {
-			if (await loginLink.isVisible({ timeout: 8000 })) {
-				await loginLink.click({ timeout: 8000 });
-			} else {
-				await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+			if (await locator.isVisible({ timeout })) {
+				await locator.click({ timeout: 10_000 });
+				return true;
 			}
 		} catch {
-			await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+			/* ignore */
 		}
+		return false;
+	}
 
-		await page.waitForTimeout(2000);
-		// Salesforce / konto.auchan.pl
-		const emailField = page.locator('input[type="email"], input[name="username"], input[name="email"], #username, #email').first();
+	async function completeOauthConsentIfPresent() {
+		const url = page.url();
+		if (!/konto\.auchan\.pl/i.test(url)) return false;
+		if (!/authorization|RemoteAccess|oauth|setup\/secur/i.test(url)) return false;
+		log.info('OAuth consent page — trying Allow');
+		const candidates = [
+			page.getByRole('button', { name: /Allow|Zezwól|Zezwól na dostęp|Akceptuj|Allow Access|Continue|Kontynuuj|Zatwierdź/i }),
+			page.locator('#oaapprove, input#oaapprove, input[name="save"], input[value*="Allow" i]'),
+			page.locator('input[type="submit"], button[type="submit"]'),
+		];
+		for (const loc of candidates) {
+			if (await clickIfVisible(loc.first(), 2500)) {
+				await sleep(2000);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	async function waitUntilLoggedIn({ timeoutMs = 120_000 } = {}) {
+		const deadline = Date.now() + timeoutMs;
+		let last = { isLoggedIn: false, token: null, url: page.url() };
+		while (Date.now() < deadline) {
+			await completeOauthConsentIfPresent();
+			const url = page.url();
+			last = { ...(await readCsrfContext().catch(() => ({ isLoggedIn: false, token: null }))), url };
+
+			// UI hint: „Wyloguj” / konto zalogowane
+			const logoutVisible = await page
+				.getByRole('link', { name: /Wyloguj|Moje konto|Konto/i })
+				.first()
+				.isVisible({ timeout: 500 })
+				.catch(() => false);
+
+			if (/zakupy\.auchan\.pl/i.test(url) && (last.isLoggedIn || logoutVisible)) {
+				if (!last.isLoggedIn) {
+					// SPA jeszcze nie zhydratowana — reload SSR
+					await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
+					await sleep(1500);
+					last = { ...(await readCsrfContext()), url: page.url() };
+				}
+				if (last.isLoggedIn && last.token) {
+					return last;
+				}
+			}
+
+			// Nie przerywaj OAuth własnym goto — czekaj na redirect IdP → sklep
+			if (/konto\.auchan\.pl/i.test(url)) {
+				await sleep(1500);
+				continue;
+			}
+
+			if (/zakupy\.auchan\.pl/i.test(url) && !last.isLoggedIn) {
+				await sleep(1500);
+				continue;
+			}
+
+			await sleep(1000);
+		}
+		throw new Error(
+			`Login nie ustawił session.isLoggedIn (url=${last.url}, csrf=${Boolean(last.token)}). ` +
+				`GET /cart działa też anonimowo — nie jest dowodem logowania.`,
+		);
+	}
+
+	async function login() {
+		log.info('Login to Auchan account');
+		// Wejście przez /login sklepu — zachowuje OAuth return URL (nie skacz ręcznie na IdP).
+		await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+		await sleep(2000);
+
+		// Czasem od razu jesteśmy na konto.auchan.pl
+		const emailField = page
+			.locator('input[type="email"], input[name="username"], input[name="email"], #username, #email')
+			.first();
 		const passwordField = page.locator('input[type="password"], input[name="password"], #password').first();
-		await emailField.waitFor({ state: 'visible', timeout: 30_000 });
+		await emailField.waitFor({ state: 'visible', timeout: 45_000 });
 		await emailField.fill(email);
 		await passwordField.fill(password);
-		// Przycisk na stronie Auchan to „Logowanie” (nie „Zaloguj”).
 		const submit = page.getByRole('button', { name: /Logowanie|Zaloguj|Log in|Kontynuuj|Dalej|Sign in/i }).first();
 		try {
 			await submit.click({ timeout: 15_000 });
@@ -117,41 +186,8 @@ export async function runCartFill(input) {
 			await page.locator('button[type="submit"], input[type="submit"]').first().click({ timeout: 10_000 });
 		}
 
-		// poczekaj na powrót do sklepu lub błąd
-		try {
-			await page.waitForURL(/zakupy\.auchan\.pl/i, { timeout: 60_000 });
-		} catch {
-			/* może zostać na IdP — spróbuj wrócić */
-			await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
-		}
-		await sleep(1500);
-
-		const session = await page.evaluate(async () => {
-			const res = await fetch('/api/cart/v1/carts/active', {
-				credentials: 'include',
-				headers: { Accept: 'application/json' },
-			});
-			const text = await res.text();
-			return { status: res.status, body: text.slice(0, 400) };
-		});
-		if (session.status !== 200) {
-			throw new Error(`Po logowaniu koszyk niedostępny (HTTP ${session.status}): ${session.body}`);
-		}
-		// Odśwież SSR state — CSRF token musi pochodzić z zalogowanej sesji.
-		await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(async (err) => {
-			if (/interrupted by another navigation/i.test(String(err?.message ?? err))) {
-				await sleep(2500);
-				await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
-				return;
-			}
-			throw err;
-		});
-		await sleep(1000);
-		const csrf = await readCsrfContext();
-		if (!csrf.token) {
-			throw new Error('Po logowaniu brak CSRF token w __INITIAL_STATE__');
-		}
-		log.info('Logged in — active cart OK', { csrf: true, isLoggedIn: csrf.isLoggedIn });
+		const csrf = await waitUntilLoggedIn({ timeoutMs: 120_000 });
+		log.info('Logged in — session OK', { csrf: Boolean(csrf.token), isLoggedIn: csrf.isLoggedIn, url: page.url() });
 	}
 
 	async function safeGoto(url, { timeout = 60_000, attempts = 3 } = {}) {
@@ -273,11 +309,18 @@ export async function runCartFill(input) {
 	async function applyQuantities(lines) {
 		// Auchan SPA: POST wymaga X-CSRF-TOKEN + ecom-request-source (inaczej 403 ecom-csrf-failure).
 		let ctx = await readCsrfContext();
-		if (!ctx.token || !ctx.isLoggedIn) {
+		if (!ctx.isLoggedIn || !ctx.token) {
 			await ensureShopOrigin();
 			await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 });
 			await sleep(1000);
 			ctx = await readCsrfContext();
+		}
+		if (!ctx.isLoggedIn) {
+			return {
+				status: 0,
+				ok: false,
+				data: { error: 'Brak zalogowanej sesji (session.isLoggedIn=false) — apply-quantity będzie 403' },
+			};
 		}
 		if (!ctx.token) {
 			return { status: 0, ok: false, data: { error: 'Brak CSRF token w __INITIAL_STATE__' } };
