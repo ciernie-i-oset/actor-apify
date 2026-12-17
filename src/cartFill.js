@@ -31,6 +31,8 @@ export async function runCartFill(input) {
 	const password = String(input.auchanPassword ?? process.env.AUCHAN_PASSWORD ?? '');
 	const delayMs = Math.max(0, Number(input.requestDelayMs ?? 800));
 	const pickupStoreQuery = String(input.pickupStoreQuery ?? input.pickupStoreId ?? '').trim();
+	// Domyślnie SKIP — preferCollection psuje fill redirectem OAuth; odbiór ustaw ręcznie na koncie.
+	const doPreferCollection = input.preferCollection === true;
 
 	if (!items.length) {
 		throw new Error('cartFill wymaga items: [{ retailerProductId, quantity }]');
@@ -147,26 +149,34 @@ export async function runCartFill(input) {
 				await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
 				await sleep(800);
 				if (/konto\.auchan\.pl|authorization|RemoteAccess/i.test(page.url())) {
-					await sleep(2000);
+					lastErr = new Error(`Nadal na IdP po goto (${page.url().slice(0, 120)})`);
+					await sleep(2500);
 					continue;
 				}
 				return;
 			} catch (err) {
-				lastErr = err;
+				lastErr = err instanceof Error ? err : new Error(String(err));
 				const msg = String(err?.message ?? err);
 				if (/interrupted by another navigation/i.test(msg) && i < attempts) {
 					log.warning(`Navigation interrupted — wait & retry (${i}/${attempts})`);
-					await sleep(2000);
+					await sleep(2500);
 					continue;
 				}
 				if (i < attempts && isTransientNavError(err)) {
 					await sleep(1500 * i);
 					continue;
 				}
-				throw err;
+				throw lastErr;
 			}
 		}
-		throw lastErr;
+		throw lastErr ?? new Error(`safeGoto failed for ${url}`);
+	}
+
+	async function ensureShopOrigin() {
+		if (/zakupy\.auchan\.pl/i.test(page.url()) && !/authorization|RemoteAccess/i.test(page.url())) {
+			return;
+		}
+		await safeGoto('https://zakupy.auchan.pl/');
 	}
 
 	async function preferCollection() {
@@ -174,7 +184,7 @@ export async function runCartFill(input) {
 			propositionId: COLLECTION_PROPOSITION_ID,
 			pickupStoreQuery: pickupStoreQuery || null,
 		});
-		// Całość opcjonalna — błąd tu NIE może zabić fillu (wcześniej goto poza try/catch).
+		// Całość opcjonalna — błąd tu NIE może zabić fillu.
 		try {
 			await safeGoto('https://zakupy.auchan.pl/checkout/delivery', { timeout: 45_000 });
 			const collection = page.getByRole('button', { name: /Odbiór|Click.?collect|Odbierz/i }).first();
@@ -193,14 +203,13 @@ export async function runCartFill(input) {
 					}
 				}
 			}
-			await safeGoto('https://zakupy.auchan.pl/');
 		} catch (err) {
-			log.warning(`Nie ustawiono punktu odbioru automatycznie (${err.message}). Kontynuuję fill.`);
-			try {
-				await safeGoto('https://zakupy.auchan.pl/');
-			} catch (navErr) {
-				log.warning(`Powrót na sklep po preferCollection: ${navErr.message}`);
-			}
+			log.warning(`Nie ustawiono punktu odbioru automatycznie (${err?.message ?? err}). Kontynuuję fill.`);
+		}
+		try {
+			await ensureShopOrigin();
+		} catch (navErr) {
+			log.warning(`Powrót na sklep po preferCollection: ${navErr?.message ?? navErr}`);
 		}
 	}
 
@@ -307,10 +316,15 @@ export async function runCartFill(input) {
 	});
 
 	try {
-		log.info('cartFill start', { itemCount: items.length, dryRun });
+		log.info('cartFill start', { itemCount: items.length, dryRun, preferCollection: doPreferCollection });
 		await warmSession();
 		await login();
-		await preferCollection();
+		await ensureShopOrigin();
+		if (doPreferCollection) {
+			await preferCollection();
+		} else {
+			log.info('Skipping preferCollection (set preferCollection:true to enable)');
+		}
 
 		const added = [];
 		const failed = [];
