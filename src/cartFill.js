@@ -100,67 +100,90 @@ export async function runCartFill(input) {
 		return false;
 	}
 
-	async function completeOauthConsentIfPresent() {
+	async function hasLoginForm() {
+		return page
+			.locator('input[type="password"], input[name="password"], #password')
+			.first()
+			.isVisible({ timeout: 800 })
+			.catch(() => false);
+	}
+
+	/**
+	 * Login IdP siedzi na konto.auchan.pl/authorization?...RemoteAccess... —
+	 * NIE mylić z prawdziwym consent (RemoteAccessAuthorizationPage.apexp).
+	 */
+	async function completeOauthConsentIfPresent(attemptRef) {
 		const url = page.url();
 		if (!/konto\.auchan\.pl/i.test(url)) return false;
-		if (!/authorization|RemoteAccess|oauth|setup\/secur/i.test(url)) return false;
-		log.info('OAuth consent page — trying Allow');
-		const candidates = [
-			page.getByRole('button', { name: /Allow|Zezwól|Zezwól na dostęp|Akceptuj|Allow Access|Continue|Kontynuuj|Zatwierdź/i }),
-			page.locator('#oaapprove, input#oaapprove, input[name="save"], input[value*="Allow" i]'),
-			page.locator('input[type="submit"], button[type="submit"]'),
-		];
-		for (const loc of candidates) {
-			if (await clickIfVisible(loc.first(), 2500)) {
-				await sleep(2000);
-				return true;
-			}
+		if (await hasLoginForm()) return false; // to formularz logowania, nie Allow
+		const isConsentPath = /RemoteAccessAuthorizationPage\.apexp/i.test(url) || /\/setup\/secur\//i.test(url);
+		const allowBtn = page
+			.getByRole('button', { name: /^(Allow|Zezwól|Zezwól na dostęp|Allow Access)$/i })
+			.or(page.locator('#oaapprove, input#oaapprove, input[name="save"][value*="Allow" i]'))
+			.first();
+		const allowVisible = await allowBtn.isVisible({ timeout: 1500 }).catch(() => false);
+		if (!isConsentPath && !allowVisible) return false;
+		if (attemptRef.count >= 3) {
+			log.warning('OAuth Allow: limit 3 prób — czekam na redirect');
+			return false;
+		}
+		attemptRef.count += 1;
+		log.info(`OAuth consent — Allow attempt ${attemptRef.count}/3`);
+		if (allowVisible) {
+			await allowBtn.click({ timeout: 10_000 }).catch(() => {});
+			await sleep(2500);
+			return true;
 		}
 		return false;
 	}
 
 	async function waitUntilLoggedIn({ timeoutMs = 120_000 } = {}) {
 		const deadline = Date.now() + timeoutMs;
+		const allowAttempts = { count: 0 };
 		let last = { isLoggedIn: false, token: null, url: page.url() };
+		let lastLogAt = 0;
 		while (Date.now() < deadline) {
-			await completeOauthConsentIfPresent();
+			await completeOauthConsentIfPresent(allowAttempts);
 			const url = page.url();
 			last = { ...(await readCsrfContext().catch(() => ({ isLoggedIn: false, token: null }))), url };
 
-			// UI hint: „Wyloguj” / konto zalogowane
-			const logoutVisible = await page
-				.getByRole('link', { name: /Wyloguj|Moje konto|Konto/i })
-				.first()
-				.isVisible({ timeout: 500 })
-				.catch(() => false);
-
-			if (/zakupy\.auchan\.pl/i.test(url) && (last.isLoggedIn || logoutVisible)) {
-				if (!last.isLoggedIn) {
-					// SPA jeszcze nie zhydratowana — reload SSR
-					await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
-					await sleep(1500);
-					last = { ...(await readCsrfContext()), url: page.url() };
-				}
-				if (last.isLoggedIn && last.token) {
-					return last;
-				}
+			if (Date.now() - lastLogAt > 15_000) {
+				lastLogAt = Date.now();
+				log.info('Waiting for shop session', {
+					url: url.slice(0, 120),
+					isLoggedIn: last.isLoggedIn,
+					hasLoginForm: await hasLoginForm(),
+				});
 			}
 
-			// Nie przerywaj OAuth własnym goto — czekaj na redirect IdP → sklep
-			if (/konto\.auchan\.pl/i.test(url)) {
-				await sleep(1500);
-				continue;
+			if (/zakupy\.auchan\.pl/i.test(url) && last.isLoggedIn && last.token) {
+				return last;
 			}
 
 			if (/zakupy\.auchan\.pl/i.test(url) && !last.isLoggedIn) {
-				await sleep(1500);
-				continue;
+				// Jednorazowy reload SSR po powrocie z IdP
+				await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
+				await sleep(2000);
+				last = { ...(await readCsrfContext().catch(() => ({ isLoggedIn: false, token: null }))), url: page.url() };
+				if (last.isLoggedIn && last.token) return last;
 			}
 
-			await sleep(1000);
+			// Formularz logowania nadal widoczny = submit nie przeszedł / złe hasło
+			if (/konto\.auchan\.pl/i.test(url) && (await hasLoginForm())) {
+				const errText = await page
+					.locator('.error, .loginError, [role="alert"], .slds-notify')
+					.first()
+					.textContent({ timeout: 500 })
+					.catch(() => null);
+				if (errText && errText.trim()) {
+					throw new Error(`Logowanie odrzucone przez IdP: ${errText.trim().slice(0, 200)}`);
+				}
+			}
+
+			await sleep(2000);
 		}
 		throw new Error(
-			`Login nie ustawił session.isLoggedIn (url=${last.url}, csrf=${Boolean(last.token)}). ` +
+			`Login nie ustawił session.isLoggedIn (url=${last.url?.slice(0, 160)}, csrf=${Boolean(last.token)}). ` +
 				`GET /cart działa też anonimowo — nie jest dowodem logowania.`,
 		);
 	}
@@ -171,22 +194,43 @@ export async function runCartFill(input) {
 		await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
 		await sleep(2000);
 
-		// Czasem od razu jesteśmy na konto.auchan.pl
 		const emailField = page
 			.locator('input[type="email"], input[name="username"], input[name="email"], #username, #email')
 			.first();
 		const passwordField = page.locator('input[type="password"], input[name="password"], #password').first();
 		await emailField.waitFor({ state: 'visible', timeout: 45_000 });
+		await emailField.click({ timeout: 5000 });
+		await emailField.fill('');
 		await emailField.fill(email);
+		await passwordField.click({ timeout: 5000 });
+		await passwordField.fill('');
 		await passwordField.fill(password);
-		const submit = page.getByRole('button', { name: /Logowanie|Zaloguj|Log in|Kontynuuj|Dalej|Sign in/i }).first();
-		try {
-			await submit.click({ timeout: 15_000 });
-		} catch {
-			await page.locator('button[type="submit"], input[type="submit"]').first().click({ timeout: 10_000 });
+
+		// Tylko przycisk „Logowanie” — bez fallbacku na dowolny submit (pętla OAuth).
+		const submit = page.getByRole('button', { name: /^Logowanie$/i }).first();
+		await submit.click({ timeout: 15_000 });
+
+		// Poczekaj aż formularz zniknie albo wrócimy do sklepu (bez spamowania Allow).
+		await Promise.race([
+			page.waitForURL(/zakupy\.auchan\.pl/i, { timeout: 90_000 }),
+			passwordField.waitFor({ state: 'hidden', timeout: 90_000 }),
+			page.waitForURL(/RemoteAccessAuthorizationPage\.apexp/i, { timeout: 90_000 }),
+		]).catch(() => {});
+		await sleep(1500);
+
+		if (await hasLoginForm()) {
+			const errText = await page
+				.locator('.error, .loginError, [role="alert"], .slds-notify')
+				.first()
+				.textContent({ timeout: 1000 })
+				.catch(() => null);
+			throw new Error(
+				`Po kliknięciu Logowanie nadal widać formularz (url=${page.url().slice(0, 120)}` +
+					`${errText ? `, err=${errText.trim().slice(0, 160)}` : ''})`,
+			);
 		}
 
-		const csrf = await waitUntilLoggedIn({ timeoutMs: 120_000 });
+		const csrf = await waitUntilLoggedIn({ timeoutMs: 90_000 });
 		log.info('Logged in — session OK', { csrf: Boolean(csrf.token), isLoggedIn: csrf.isLoggedIn, url: page.url() });
 	}
 
