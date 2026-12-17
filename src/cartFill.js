@@ -285,7 +285,7 @@ export async function runCartFill(input) {
 					reason: `resolve failed HTTP ${resolved.status}: ${resolved.body ?? ''}`,
 				});
 				await Actor.pushData({
-					type: 'item_result',
+					recordType: 'item_result',
 					status: 'FAILED',
 					retailerProductId: row.retailerProductId,
 					quantity: row.quantity,
@@ -296,7 +296,7 @@ export async function runCartFill(input) {
 			if (resolved.available === false) {
 				failed.push({ ...row, productId: resolved.productId, reason: 'unavailable' });
 				await Actor.pushData({
-					type: 'item_result',
+					recordType: 'item_result',
 					status: 'FAILED',
 					retailerProductId: row.retailerProductId,
 					productId: resolved.productId,
@@ -316,7 +316,7 @@ export async function runCartFill(input) {
 					dryRun: true,
 				});
 				await Actor.pushData({
-					type: 'item_result',
+					recordType: 'item_result',
 					status: 'DRY_RUN',
 					retailerProductId: row.retailerProductId,
 					productId: resolved.productId,
@@ -335,7 +335,7 @@ export async function runCartFill(input) {
 						response: result.data,
 					});
 					await Actor.pushData({
-						type: 'item_result',
+						recordType: 'item_result',
 						status: 'FAILED',
 						retailerProductId: row.retailerProductId,
 						productId: resolved.productId,
@@ -352,7 +352,7 @@ export async function runCartFill(input) {
 						quantity: row.quantity,
 					});
 					await Actor.pushData({
-						type: 'item_result',
+						recordType: 'item_result',
 						status: 'ADDED',
 						retailerProductId: row.retailerProductId,
 						productId: resolved.productId,
@@ -366,7 +366,7 @@ export async function runCartFill(input) {
 
 		const cart = dryRun ? null : await readCart();
 		const summary = {
-			type: 'cart_summary',
+			recordType: 'cart_summary',
 			dryRun,
 			addedCount: added.length,
 			failedCount: failed.length,

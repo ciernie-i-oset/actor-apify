@@ -2,7 +2,7 @@
 	"$schema": "https://apify.com/schemas/v1/dataset.ide.json",
 	"actorSpecification": 1,
 	"fields": {
-		"type": { "type": "string", "nullable": true },
+		"recordType": { "type": "string", "nullable": true },
 		"status": { "type": "string", "nullable": true },
 		"ean": { "type": "string", "nullable": true },
 		"name": { "type": "string", "nullable": true },
@@ -23,12 +23,12 @@
 		"overview": {
 			"title": "Overview",
 			"transformation": {
-				"fields": ["type", "status", "ean", "name", "price", "externalId", "retailerProductId", "quantity", "category"]
+				"fields": ["recordType", "status", "ean", "name", "price", "externalId", "retailerProductId", "quantity", "category"]
 			},
 			"display": {
 				"component": "table",
 				"properties": {
-					"type": { "label": "Type", "format": "text" },
+					"recordType": { "label": "Type", "format": "text" },
 					"status": { "label": "Status", "format": "text" },
 					"ean": { "label": "EAN", "format": "text" },
 					"name": { "label": "Name", "format": "text" },
