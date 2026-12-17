@@ -1,13 +1,59 @@
 {
 	"$schema": "https://apify.com/schemas/v1/input.ide.json",
-	"title": "Auchan catalog input",
+	"title": "Auchan catalog / cart fill",
 	"type": "object",
 	"schemaVersion": 1,
 	"properties": {
-		"productIds": {
-			"title": "Selected product IDs",
+		"mode": {
+			"title": "Mode",
+			"type": "string",
+			"description": "catalog = pobieranie katalogu; cartFill = napełnianie koszyka Auchan (bez płatności).",
+			"editor": "select",
+			"default": "catalog",
+			"enum": ["catalog", "cartFill"],
+			"enumTitles": ["Catalog scrape", "Fill Auchan cart (click & collect)"]
+		},
+		"items": {
+			"title": "Cart items (cartFill)",
 			"type": "array",
-			"description": "Lista retailerProductId z URL Auchan (np. 00638451). Jeśli podane — pomija listing kategorii i strzela tylko po te produkty (z EAN z BOP).",
+			"description": "Pozycje do koszyka: retailerProductId + quantity. Wymagane w trybie cartFill.",
+			"editor": "json",
+			"prefill": [
+				{ "retailerProductId": "00997334", "quantity": 1 },
+				{ "retailerProductId": "00638451", "quantity": 1 }
+			]
+		},
+		"auchanEmail": {
+			"title": "Auchan account email (cartFill)",
+			"type": "string",
+			"description": "Email do zakupy.auchan.pl / konto.auchan.pl. Lepiej trzymać w Apify secret / env AUCHAN_EMAIL.",
+			"editor": "textfield",
+			"isSecret": true
+		},
+		"auchanPassword": {
+			"title": "Auchan account password (cartFill)",
+			"type": "string",
+			"description": "Hasło konta Auchan. Lepiej Apify secret / env AUCHAN_PASSWORD.",
+			"editor": "textfield",
+			"isSecret": true
+		},
+		"pickupStoreQuery": {
+			"title": "Pickup store search (cartFill)",
+			"type": "string",
+			"description": "Fraza do wyszukania punktu odbioru osobistego (np. Gdańsk Szczęśliwa). Opcjonalne — punkt można ustawić raz ręcznie na koncie.",
+			"editor": "textfield"
+		},
+		"dryRun": {
+			"title": "Dry run (cartFill)",
+			"type": "boolean",
+			"description": "Tylko resolve productId / log — bez apply-quantity.",
+			"editor": "checkbox",
+			"default": false
+		},
+		"productIds": {
+			"title": "Selected product IDs (catalog)",
+			"type": "array",
+			"description": "Lista retailerProductId z URL Auchan (np. 00638451). Jeśli podane — pomija listing kategorii.",
 			"editor": "stringList",
 			"prefill": ["00638451", "00638448", "00997334"]
 		},
@@ -35,9 +81,9 @@
 			"default": true
 		},
 		"requestDelayMs": {
-			"title": "Delay between BOP requests (ms)",
+			"title": "Delay between BOP/cart requests (ms)",
 			"type": "integer",
-			"description": "Opóźnienie między requestami EAN (BOP). Za małe → WAF 405.",
+			"description": "Opóźnienie między requestami BOP / apply-quantity.",
 			"editor": "number",
 			"default": 800,
 			"minimum": 0,

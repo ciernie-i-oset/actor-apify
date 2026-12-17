@@ -1,13 +1,19 @@
-# Auchan PL catalog (Apify Actor)
+# Auchan PL catalog + cart fill (Apify Actor)
 
-Batch Actor: pobiera produkty z `zakupy.auchan.pl` do datasetu.
+Dwa tryby (`mode`):
 
-## Apify
+| mode | Co robi |
+| --- | --- |
+| `catalog` (domyślny) | Scraping katalogu → dataset (EAN z BOP) |
+| `cartFill` | Loguje się na konto Auchan i napełnia koszyk (`apply-quantity`), **bez płatności** |
 
-1. Build z tego repo (`https://github.com/ciernie-i-oset/actor-apify.git`)
-2. Start z inputem np. `{ "maxProducts": 100, "listId": "8029" }`
-3. Skopiuj **dataset ID**
-4. Import do ceryx:
+## Catalog
+
+```json
+{ "mode": "catalog", "maxProducts": 100 }
+```
+
+Import do ceryx:
 
 ```http
 POST /catalog/import/apify
@@ -15,7 +21,26 @@ Authorization: Bearer <operator-jwt>
 { "datasetId": "<id>" }
 ```
 
-Wymaga `APIFY_TOKEN` w ceryx.
+## Cart fill (odbiór osobisty)
+
+```json
+{
+  "mode": "cartFill",
+  "auchanEmail": "...",
+  "auchanPassword": "...",
+  "pickupStoreQuery": "Gdańsk Szczęśliwa",
+  "items": [
+    { "retailerProductId": "00997334", "quantity": 2 },
+    { "retailerProductId": "00638451", "quantity": 1 }
+  ]
+}
+```
+
+- API koszyka: `POST /api/cart/v1/carts/active/apply-quantity` z `productId` (UUID z BOP).
+- Po runie sprawdź koszyk w Auchan, zapłać ręcznie, odbierz osobiście.
+- `dryRun: true` — tylko resolve, bez dodawania do koszyka.
+
+ceryx: `POST /purchasing/auchan/prepare` → `POST /purchasing/auchan/batches/{id}/fill`.
 
 ## Lokalnie
 

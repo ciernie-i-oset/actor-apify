@@ -1,0 +1,388 @@
+/**
+ * Napełnia aktywny koszyk Auchan (bez płatności).
+ * API (SPA): POST /api/cart/v1/carts/active/apply-quantity
+ * Body: [{ productId: <UUID>, quantity: <number> }]
+ * retailerProductId (np. 00997334) → productId UUID przez BOP.
+ * Odbiór osobisty: CUSTOMER_COLLECTION (propozycja 61ffc645-…).
+ */
+import { Actor, log } from 'apify';
+import { chromium } from 'playwright';
+
+const COLLECTION_PROPOSITION_ID = '61ffc645-524b-4aa4-b998-7ef46ce9a930';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isTransientNavError(err) {
+	const msg = String(err?.message ?? err ?? '');
+	return /ERR_NETWORK_CHANGED|ERR_CONNECTION_|ERR_NAME_NOT_RESOLVED|ERR_TIMED_OUT|Timeout|net::ERR_/i.test(msg);
+}
+
+export async function runCartFill(input) {
+	const items = Array.isArray(input.items)
+		? input.items
+				.map((row) => ({
+					retailerProductId: String(row.retailerProductId ?? row.externalId ?? '').trim(),
+					quantity: Math.max(1, Number(row.quantity ?? 1)),
+					name: row.name ? String(row.name) : null,
+				}))
+				.filter((row) => row.retailerProductId)
+		: [];
+	const dryRun = Boolean(input.dryRun);
+	const email = String(input.auchanEmail ?? process.env.AUCHAN_EMAIL ?? '').trim();
+	const password = String(input.auchanPassword ?? process.env.AUCHAN_PASSWORD ?? '');
+	const delayMs = Math.max(0, Number(input.requestDelayMs ?? 800));
+	const pickupStoreQuery = String(input.pickupStoreQuery ?? input.pickupStoreId ?? '').trim();
+
+	if (!items.length) {
+		throw new Error('cartFill wymaga items: [{ retailerProductId, quantity }]');
+	}
+	if (!email || !password) {
+		throw new Error('cartFill wymaga auchanEmail + auchanPassword (lub AUCHAN_EMAIL / AUCHAN_PASSWORD)');
+	}
+
+	const browser = await chromium.launch({
+		headless: true,
+		args: ['--disable-blink-features=AutomationControlled'],
+	});
+
+	const newPage = async () =>
+		browser.newPage({
+			locale: 'pl-PL',
+			userAgent:
+				'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+		});
+
+	let page = await newPage();
+
+	async function warmSession({ maxAttempts = 5 } = {}) {
+		let lastErr = null;
+		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+			try {
+				log.info(`Open Auchan homepage${attempt > 1 ? ` attempt ${attempt}/${maxAttempts}` : ''}`);
+				await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+				try {
+					const accept = page.getByRole('button', { name: /Akceptuję wszystkie/i });
+					if (await accept.isVisible({ timeout: 5000 })) {
+						await accept.click({ timeout: 5000 });
+					}
+				} catch {
+					/* optional */
+				}
+				await sleep(800);
+				return;
+			} catch (err) {
+				lastErr = err;
+				if (!isTransientNavError(err) || attempt === maxAttempts) break;
+				const wait = Math.min(20_000, 1500 * 2 ** (attempt - 1));
+				log.warning(`Navigation failed (${err.message}) — retry in ${wait}ms`);
+				try {
+					await page.close();
+				} catch {
+					/* ignore */
+				}
+				page = await newPage();
+				await sleep(wait);
+			}
+		}
+		throw lastErr;
+	}
+
+	async function login() {
+		log.info('Login to Auchan account');
+		// Wejście w flow logowania z poziomu sklepu
+		const loginLink = page.getByRole('link', { name: /Zaloguj|Moje konto|Zaloguj się/i }).first();
+		try {
+			if (await loginLink.isVisible({ timeout: 8000 })) {
+				await loginLink.click({ timeout: 8000 });
+			} else {
+				await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+			}
+		} catch {
+			await page.goto('https://zakupy.auchan.pl/login', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+		}
+
+		await page.waitForTimeout(2000);
+		// Salesforce / konto.auchan.pl
+		const emailField = page.locator('input[type="email"], input[name="username"], input[name="email"], #username, #email').first();
+		const passwordField = page.locator('input[type="password"], input[name="password"], #password').first();
+		await emailField.waitFor({ state: 'visible', timeout: 30_000 });
+		await emailField.fill(email);
+		await passwordField.fill(password);
+		const submit = page.getByRole('button', { name: /Zaloguj|Log in|Kontynuuj|Dalej|Sign in/i }).first();
+		await submit.click({ timeout: 10_000 });
+
+		// poczekaj na powrót do sklepu lub błąd
+		try {
+			await page.waitForURL(/zakupy\.auchan\.pl/i, { timeout: 60_000 });
+		} catch {
+			/* może zostać na IdP — spróbuj wrócić */
+			await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+		}
+		await sleep(1500);
+
+		const session = await page.evaluate(async () => {
+			const res = await fetch('/api/cart/v1/carts/active', {
+				credentials: 'include',
+				headers: { Accept: 'application/json' },
+			});
+			const text = await res.text();
+			return { status: res.status, body: text.slice(0, 400) };
+		});
+		if (session.status !== 200) {
+			throw new Error(`Po logowaniu koszyk niedostępny (HTTP ${session.status}): ${session.body}`);
+		}
+		log.info('Logged in — active cart OK');
+	}
+
+	async function preferCollection() {
+		log.info('Prefer click & collect (CUSTOMER_COLLECTION)', {
+			propositionId: COLLECTION_PROPOSITION_ID,
+			pickupStoreQuery: pickupStoreQuery || null,
+		});
+		// Próba UI: strona dostawy / odbioru — nie blokuje fillu gdy się nie uda
+		try {
+			await page.goto('https://zakupy.auchan.pl/checkout/delivery', {
+				waitUntil: 'domcontentloaded',
+				timeout: 45_000,
+			});
+			const collection = page.getByRole('button', { name: /Odbiór|Click.?collect|Odbierz/i }).first();
+			if (await collection.isVisible({ timeout: 8000 })) {
+				await collection.click({ timeout: 8000 });
+				await sleep(1000);
+			}
+			if (pickupStoreQuery) {
+				const search = page.getByPlaceholder(/Szukaj|miasto|kod|sklep/i).first();
+				if (await search.isVisible({ timeout: 5000 })) {
+					await search.fill(pickupStoreQuery);
+					await sleep(1500);
+					const option = page.getByText(new RegExp(pickupStoreQuery, 'i')).first();
+					if (await option.isVisible({ timeout: 5000 })) {
+						await option.click({ timeout: 5000 });
+					}
+				}
+			}
+		} catch (err) {
+			log.warning(`Nie ustawiono punktu odbioru automatycznie (${err.message}). Ustaw raz ręcznie na koncie.`);
+		}
+		await page.goto('https://zakupy.auchan.pl/', { waitUntil: 'domcontentloaded', timeout: 60_000 });
+	}
+
+	async function resolveProduct(retailerProductId) {
+		return page.evaluate(async (id) => {
+			const res = await fetch(
+				`/api/webproductpagews/v5/products/bop?retailerProductId=${encodeURIComponent(id)}`,
+				{ headers: { Accept: 'application/json' }, credentials: 'include' },
+			);
+			const text = await res.text();
+			if (!res.ok || !text.trim() || /^\s*</.test(text) || /Human Verification/i.test(text)) {
+				return { ok: false, status: res.status, body: text.slice(0, 200) };
+			}
+			let data;
+			try {
+				data = JSON.parse(text);
+			} catch {
+				return { ok: false, status: res.status, body: 'invalid json' };
+			}
+			const p = data.product ?? {};
+			return {
+				ok: true,
+				productId: p.productId ? String(p.productId) : null,
+				retailerProductId: String(p.retailerProductId ?? id),
+				name: p.name ? String(p.name) : null,
+				available: p.available !== false,
+			};
+		}, retailerProductId);
+	}
+
+	async function applyQuantities(lines) {
+		return page.evaluate(async (payload) => {
+			const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
+				method: 'POST',
+				credentials: 'include',
+				headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+				body: JSON.stringify(payload),
+			});
+			const text = await res.text();
+			let data = null;
+			try {
+				data = text ? JSON.parse(text) : null;
+			} catch {
+				data = { raw: text.slice(0, 500) };
+			}
+			return { status: res.status, ok: res.ok, data };
+		}, lines);
+	}
+
+	async function readCart() {
+		return page.evaluate(async () => {
+			const res = await fetch('/api/cart/v1/carts/active', {
+				credentials: 'include',
+				headers: { Accept: 'application/json' },
+			});
+			const text = await res.text();
+			let data = null;
+			try {
+				data = JSON.parse(text);
+			} catch {
+				return { status: res.status, ok: false, raw: text.slice(0, 400) };
+			}
+			const items = [];
+			const groups = data.items ?? data.itemGroups ?? [];
+			if (Array.isArray(data.items)) {
+				for (const it of data.items) {
+					items.push({
+						productId: it.productId,
+						quantity: it.quantity?.quantityInBasket ?? it.quantity ?? null,
+						name: it.name ?? it.productName ?? null,
+					});
+				}
+			} else if (Array.isArray(groups)) {
+				for (const g of groups) {
+					for (const it of g.items ?? []) {
+						items.push({
+							productId: it.productId,
+							quantity: it.quantity?.quantityInBasket ?? it.quantity ?? null,
+							name: it.name ?? it.productName ?? null,
+						});
+					}
+				}
+			}
+			return {
+				status: res.status,
+				ok: res.ok,
+				itemCount: items.length,
+				items,
+				restrictions: data.activeCheckoutGroup?.checkoutRestrictions ?? null,
+				shippingGroupTypeDisplayName: data.activeCheckoutGroup?.shippingGroupTypeDisplayName ?? null,
+				totals: data.activeCheckoutGroupTotals?.display ?? null,
+			};
+		});
+	}
+
+	Actor.on('aborting', async () => {
+		log.warning('Aborting cartFill');
+		try {
+			await browser.close();
+		} catch {
+			/* ignore */
+		}
+		await Actor.exit();
+	});
+
+	try {
+		log.info('cartFill start', { itemCount: items.length, dryRun });
+		await warmSession();
+		await login();
+		await preferCollection();
+
+		const added = [];
+		const failed = [];
+
+		for (const row of items) {
+			const resolved = await resolveProduct(row.retailerProductId);
+			if (!resolved.ok || !resolved.productId) {
+				failed.push({
+					...row,
+					reason: `resolve failed HTTP ${resolved.status}: ${resolved.body ?? ''}`,
+				});
+				await Actor.pushData({
+					type: 'item_result',
+					status: 'FAILED',
+					retailerProductId: row.retailerProductId,
+					quantity: row.quantity,
+					error: resolved.body ?? `HTTP ${resolved.status}`,
+				});
+				continue;
+			}
+			if (resolved.available === false) {
+				failed.push({ ...row, productId: resolved.productId, reason: 'unavailable' });
+				await Actor.pushData({
+					type: 'item_result',
+					status: 'FAILED',
+					retailerProductId: row.retailerProductId,
+					productId: resolved.productId,
+					name: resolved.name,
+					quantity: row.quantity,
+					error: 'unavailable',
+				});
+				continue;
+			}
+
+			if (dryRun) {
+				added.push({
+					retailerProductId: row.retailerProductId,
+					productId: resolved.productId,
+					name: resolved.name ?? row.name,
+					quantity: row.quantity,
+					dryRun: true,
+				});
+				await Actor.pushData({
+					type: 'item_result',
+					status: 'DRY_RUN',
+					retailerProductId: row.retailerProductId,
+					productId: resolved.productId,
+					name: resolved.name ?? row.name,
+					quantity: row.quantity,
+				});
+			} else {
+				const result = await applyQuantities([
+					{ productId: resolved.productId, quantity: row.quantity },
+				]);
+				if (!result.ok) {
+					failed.push({
+						...row,
+						productId: resolved.productId,
+						reason: `apply-quantity HTTP ${result.status}`,
+						response: result.data,
+					});
+					await Actor.pushData({
+						type: 'item_result',
+						status: 'FAILED',
+						retailerProductId: row.retailerProductId,
+						productId: resolved.productId,
+						name: resolved.name ?? row.name,
+						quantity: row.quantity,
+						error: `HTTP ${result.status}`,
+						response: result.data,
+					});
+				} else {
+					added.push({
+						retailerProductId: row.retailerProductId,
+						productId: resolved.productId,
+						name: resolved.name ?? row.name,
+						quantity: row.quantity,
+					});
+					await Actor.pushData({
+						type: 'item_result',
+						status: 'ADDED',
+						retailerProductId: row.retailerProductId,
+						productId: resolved.productId,
+						name: resolved.name ?? row.name,
+						quantity: row.quantity,
+					});
+				}
+			}
+			if (delayMs > 0) await sleep(delayMs);
+		}
+
+		const cart = dryRun ? null : await readCart();
+		const summary = {
+			type: 'cart_summary',
+			dryRun,
+			addedCount: added.length,
+			failedCount: failed.length,
+			added,
+			failed,
+			cart,
+			note: 'STOP przed płatnością — operator sprawdza koszyk w Auchan i płaci ręcznie (odbiór osobisty).',
+		};
+		await Actor.pushData(summary);
+		await Actor.setValue('CART_FILL_RESULT', summary);
+		log.info('cartFill done', {
+			added: added.length,
+			failed: failed.length,
+			cartItems: cart?.itemCount ?? null,
+		});
+	} finally {
+		await browser.close();
+	}
+}

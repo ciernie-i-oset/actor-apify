@@ -12,6 +12,17 @@ import { chromium } from 'playwright';
 await Actor.init();
 
 const input = (await Actor.getInput()) ?? {};
+const mode =
+	String(input.mode ?? '').trim() ||
+	(Array.isArray(input.items) && input.items.length ? 'cartFill' : 'catalog');
+
+if (mode === 'cartFill') {
+	const { runCartFill } = await import('./cartFill.js');
+	await runCartFill(input);
+	await Actor.exit();
+	// exit kończy proces — katalog poniżej tylko dla mode=catalog
+}
+
 const maxProducts = Number(input.maxProducts ?? 1000);
 /** Domyślnie: Artykuły spożywcze. */
 const category = String(input.category ?? 'e51e31a6-433c-49ce-8080-0d9e9c15e4d9');

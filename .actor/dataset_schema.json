@@ -2,27 +2,40 @@
 	"$schema": "https://apify.com/schemas/v1/dataset.ide.json",
 	"actorSpecification": 1,
 	"fields": {
+		"type": { "type": "string", "nullable": true },
+		"status": { "type": "string", "nullable": true },
 		"ean": { "type": "string", "nullable": true },
-		"name": { "type": "string" },
+		"name": { "type": "string", "nullable": true },
 		"price": { "type": "number", "nullable": true },
 		"vatRate": { "type": "number", "nullable": true },
 		"externalId": { "type": "string", "nullable": true },
-		"category": { "type": "string", "nullable": true }
+		"retailerProductId": { "type": "string", "nullable": true },
+		"productId": { "type": "string", "nullable": true },
+		"quantity": { "type": "number", "nullable": true },
+		"category": { "type": "string", "nullable": true },
+		"error": { "type": "string", "nullable": true },
+		"addedCount": { "type": "integer", "nullable": true },
+		"failedCount": { "type": "integer", "nullable": true },
+		"note": { "type": "string", "nullable": true },
+		"dryRun": { "type": "boolean", "nullable": true }
 	},
 	"views": {
 		"overview": {
 			"title": "Overview",
 			"transformation": {
-				"fields": ["ean", "name", "price", "vatRate", "externalId", "category"]
+				"fields": ["type", "status", "ean", "name", "price", "externalId", "retailerProductId", "quantity", "category"]
 			},
 			"display": {
 				"component": "table",
 				"properties": {
+					"type": { "label": "Type", "format": "text" },
+					"status": { "label": "Status", "format": "text" },
 					"ean": { "label": "EAN", "format": "text" },
 					"name": { "label": "Name", "format": "text" },
 					"price": { "label": "Price", "format": "number" },
-					"vatRate": { "label": "VAT %", "format": "number" },
 					"externalId": { "label": "External ID", "format": "text" },
+					"retailerProductId": { "label": "Auchan ID", "format": "text" },
+					"quantity": { "label": "Qty", "format": "number" },
 					"category": { "label": "Category", "format": "text" }
 				}
 			}
