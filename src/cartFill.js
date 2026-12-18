@@ -142,6 +142,7 @@ export async function runCartFill(input) {
 		const allowAttempts = { count: 0 };
 		let last = { isLoggedIn: false, token: null, url: page.url() };
 		let lastLogAt = 0;
+		let shopReloadDone = false;
 		while (Date.now() < deadline) {
 			await completeOauthConsentIfPresent(allowAttempts);
 			const url = page.url();
@@ -160,8 +161,10 @@ export async function runCartFill(input) {
 				return last;
 			}
 
-			if (/zakupy\.auchan\.pl/i.test(url) && !last.isLoggedIn) {
-				// Jednorazowy reload SSR po powrocie z IdP
+			if (/zakupy\.auchan\.pl/i.test(url) && !last.isLoggedIn && !shopReloadDone) {
+				// Jednorazowy reload SSR po powrocie z IdP (nie co 2 s).
+				shopReloadDone = true;
+				log.info('One-shot reload after IdP return');
 				await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
 				await sleep(2000);
 				last = { ...(await readCsrfContext().catch(() => ({ isLoggedIn: false, token: null }))), url: page.url() };
