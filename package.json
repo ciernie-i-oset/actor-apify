@@ -7,8 +7,10 @@
 		"node": ">=22"
 	},
 	"dependencies": {
-		"apify": "^4.0.0",
 		"playwright": "^1.49.0"
+	},
+	"optionalDependencies": {
+		"apify": "^4.0.0"
 	},
 	"devDependencies": {
 		"@apify/eslint-config": "^2.0.0",
@@ -20,6 +22,7 @@
 	"scripts": {
 		"start": "node ./src/main.js",
 		"worker": "node ./src/localWorker.js",
+		"worker:install": "npm install --omit=dev",
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
 		"lint": "eslint",

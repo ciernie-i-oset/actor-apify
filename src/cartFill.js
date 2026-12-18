@@ -5,8 +5,8 @@
  * retailerProductId (np. 00997334) → productId UUID przez BOP.
  * Odbiór osobisty: CUSTOMER_COLLECTION (propozycja 61ffc645-…).
  */
-import { Actor, log } from 'apify';
 import { chromium } from 'playwright';
+import { createLog, loadApify } from './log.js';
 
 const COLLECTION_PROPOSITION_ID = '61ffc645-524b-4aa4-b998-7ef46ce9a930';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -17,6 +17,7 @@ function isTransientNavError(err) {
 }
 
 export async function runCartFill(input) {
+	const log = await createLog();
 	const items = Array.isArray(input.items)
 		? input.items
 				.map((row) => ({
@@ -38,8 +39,14 @@ export async function runCartFill(input) {
 		String(process.env.HEADLESS ?? 'true').toLowerCase() !== 'false';
 	const localMode = input.localMode === true || process.env.CART_FILL_LOCAL === '1';
 
+	const apifyMod = localMode ? null : await loadApify();
+	const Actor = apifyMod?.Actor ?? null;
+	if (!localMode && !Actor) {
+		throw new Error('Pakiet apify jest wymagany poza localMode (Actor.pushData)');
+	}
+
 	async function pushData(record) {
-		if (localMode) return;
+		if (localMode || !Actor) return;
 		try {
 			await Actor.pushData(record);
 		} catch {

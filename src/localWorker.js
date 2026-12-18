@@ -1,18 +1,24 @@
 /**
- * Lokalny HTTP worker: Playwright cartFill bez Apify.
+ * Lokalny HTTP worker: Playwright cartFill bez wymogu pakietu Apify.
  * ceryx: app.auchan.cart-worker-url=http://127.0.0.1:8091
  *
+ *   npm install --omit=dev
+ *   npx playwright install chromium
  *   npm run worker
- *   HEADLESS=false npm run worker   # widoczna przeglądarka
+ *   $env:HEADLESS='false'; npm run worker
  */
 process.env.CART_FILL_LOCAL = '1';
 
 import http from 'node:http';
-import { log } from 'apify';
 import { runCartFill } from './cartFill.js';
 
 const PORT = Number(process.env.PORT ?? process.env.CART_WORKER_PORT ?? 8091);
 const HOST = process.env.HOST ?? '127.0.0.1';
+
+const log = {
+	info: (...a) => console.log('[INFO]', ...a),
+	error: (...a) => console.error('[ERROR]', ...a),
+};
 
 let busy = false;
 
@@ -67,7 +73,7 @@ const server = http.createServer(async (req, res) => {
 				...result,
 			});
 		} catch (err) {
-			log.error('localWorker /fill failed', { error: String(err?.message ?? err) });
+			log.error('localWorker /fill failed', String(err?.message ?? err));
 			sendJson(res, 500, {
 				ok: false,
 				error: String(err?.message ?? err),
