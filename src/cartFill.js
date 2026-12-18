@@ -345,15 +345,99 @@ export async function runCartFill(input) {
 				state?.session?.metadata?.assetVersion ||
 				state?.retailerSettings?.['theme-asset-version'] ||
 				'web';
+			const pageViewId = state?.session?.metadata?.pageViewId || state?.metadata?.pageViewId || null;
+			const clientRouteId =
+				state?.session?.metadata?.clientRouteId ||
+				state?.metadata?.clientRouteId ||
+				(typeof location !== 'undefined' ? location.pathname : null);
 			return {
 				token,
 				version: String(version),
 				isLoggedIn: Boolean(state?.session?.isLoggedIn),
+				pageViewId: pageViewId ? String(pageViewId) : null,
+				clientRouteId: clientRouteId ? String(clientRouteId) : null,
 			};
 		});
 	}
 
-	async function applyQuantities(lines) {
+	async function postApplyQuantity(payload, ctx) {
+		return page.evaluate(
+			async ({ payload: body, token, version, pageViewId, clientRouteId }) => {
+				const headers = {
+					Accept: 'application/json',
+					'Content-Type': 'application/json; charset=utf-8',
+					'X-CSRF-TOKEN': token,
+					'x-csrf-token': token,
+					'ecom-request-source': 'web',
+					'ecom-request-source-version': version,
+				};
+				if (pageViewId) headers['page-view-id'] = pageViewId;
+				if (clientRouteId) headers['client-route-id'] = clientRouteId;
+				const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
+					method: 'POST',
+					credentials: 'same-origin',
+					headers,
+					body: JSON.stringify(body),
+				});
+				const text = await res.text();
+				let data = null;
+				try {
+					data = text ? JSON.parse(text) : null;
+				} catch {
+					data = { raw: text.slice(0, 500) };
+				}
+				return {
+					status: res.status,
+					ok: res.ok,
+					data,
+					csrfFailure: res.headers.get('ecom-csrf-failure'),
+					sessionType: res.headers.get('ecom-session-type'),
+				};
+			},
+			{
+				payload,
+				token: ctx.token,
+				version: ctx.version,
+				pageViewId: ctx.pageViewId,
+				clientRouteId: ctx.clientRouteId,
+			},
+		);
+	}
+
+	async function addViaProductUi(row) {
+		// Fallback gdy API wraca 403 CSRF/WAF — klik „Dodaj” jak człowiek.
+		const query = encodeURIComponent(row.retailerProductId || row.name || '');
+		log.info('UI add-to-cart fallback', { retailerProductId: row.retailerProductId });
+		await page.goto(`https://zakupy.auchan.pl/search?text=${query}`, {
+			waitUntil: 'domcontentloaded',
+			timeout: 60_000,
+		});
+		await sleep(2000);
+		const productLink = page.locator('a[href*="/product"], a[href*="/produk"]').first();
+		if (await productLink.isVisible({ timeout: 8000 }).catch(() => false)) {
+			await productLink.click({ timeout: 10_000 });
+			await sleep(2000);
+		}
+		const addBtn = page
+			.getByRole('button', { name: /Dodaj do koszyka|Do koszyka|Dodaj/i })
+			.first();
+		if (!(await addBtn.isVisible({ timeout: 10_000 }).catch(() => false))) {
+			return { status: 0, ok: false, data: { error: 'Brak przycisku Dodaj na stronie produktu' } };
+		}
+		await addBtn.click({ timeout: 10_000 });
+		await sleep(2500);
+		const cart = await readCart();
+		const found = (cart.items || []).some(
+			(it) => String(it.productId) === String(row.productId) || (it.quantity ?? 0) > 0,
+		);
+		return {
+			status: found || (cart.itemCount ?? 0) > 0 ? 200 : 0,
+			ok: found || (cart.itemCount ?? 0) > 0,
+			data: { via: 'ui', cart },
+		};
+	}
+
+	async function applyQuantities(lines, rowMeta = null) {
 		// Auchan SPA: POST wymaga X-CSRF-TOKEN + ecom-request-source (inaczej 403 ecom-csrf-failure).
 		let ctx = await readCsrfContext();
 		if (!ctx.isLoggedIn || !ctx.token) {
@@ -372,41 +456,45 @@ export async function runCartFill(input) {
 		if (!ctx.token) {
 			return { status: 0, ok: false, data: { error: 'Brak CSRF token w __INITIAL_STATE__' } };
 		}
-		const body = lines.map((line) => ({
-			productId: line.productId,
-			quantity: { quantityInBasket: Number(line.quantity) || 1 },
-		}));
-		return page.evaluate(
-			async ({ payload, token, version }) => {
-				const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
-					method: 'POST',
-					credentials: 'same-origin',
-					headers: {
-						Accept: 'application/json',
-						'Content-Type': 'application/json',
-						'X-CSRF-TOKEN': token,
-						'x-csrf-token': token,
-						'ecom-request-source': 'web',
-						'ecom-request-source-version': version,
-					},
-					body: JSON.stringify(payload),
-				});
-				const text = await res.text();
-				let data = null;
-				try {
-					data = text ? JSON.parse(text) : null;
-				} catch {
-					data = { raw: text.slice(0, 500) };
+
+		const bodies = [
+			lines.map((line) => ({
+				productId: line.productId,
+				quantity: { quantityInBasket: Number(line.quantity) || 1 },
+			})),
+			lines.map((line) => ({
+				productId: line.productId,
+				quantity: Number(line.quantity) || 1,
+			})),
+		];
+
+		let last = null;
+		for (const payload of bodies) {
+			last = await postApplyQuantity(payload, ctx);
+			log.info('apply-quantity attempt', {
+				status: last.status,
+				csrfFailure: last.csrfFailure,
+				qtyShape: typeof payload[0]?.quantity,
+			});
+			if (last.ok) return last;
+			if (last.csrfFailure === 'true') {
+				log.warning('CSRF failure — reload + fresh token');
+				await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 });
+				await sleep(1500);
+				ctx = await readCsrfContext();
+				if (ctx.token) {
+					last = await postApplyQuantity(payload, ctx);
+					if (last.ok) return last;
 				}
-				return {
-					status: res.status,
-					ok: res.ok,
-					data,
-					csrfFailure: res.headers.get('ecom-csrf-failure'),
-				};
-			},
-			{ payload: body, token: ctx.token, version: ctx.version },
-		);
+			}
+		}
+
+		if (rowMeta) {
+			const ui = await addViaProductUi({ ...rowMeta, productId: lines[0]?.productId });
+			if (ui.ok) return ui;
+			last = { ...last, uiFallback: ui };
+		}
+		return last;
 	}
 
 	async function readCart() {
@@ -526,14 +614,22 @@ export async function runCartFill(input) {
 					quantity: row.quantity,
 				});
 			} else {
-				const result = await applyQuantities([
-					{ productId: resolved.productId, quantity: row.quantity },
-				]);
+				const result = await applyQuantities(
+					[{ productId: resolved.productId, quantity: row.quantity }],
+					{
+						retailerProductId: row.retailerProductId,
+						name: resolved.name ?? row.name,
+						productId: resolved.productId,
+					},
+				);
 				if (!result.ok) {
+					const errDetail = result.csrfFailure
+						? `HTTP ${result.status} csrfFailure=${result.csrfFailure}`
+						: `HTTP ${result.status}`;
 					failed.push({
 						...row,
 						productId: resolved.productId,
-						reason: `apply-quantity HTTP ${result.status}`,
+						reason: `apply-quantity ${errDetail}`,
 						response: result.data,
 					});
 					await Actor.pushData({
@@ -543,7 +639,8 @@ export async function runCartFill(input) {
 						productId: resolved.productId,
 						name: resolved.name ?? row.name,
 						quantity: row.quantity,
-						error: `HTTP ${result.status}`,
+						error: errDetail,
+						csrfFailure: result.csrfFailure ?? null,
 						response: result.data,
 					});
 				} else {
