@@ -33,6 +33,19 @@ export async function runCartFill(input) {
 	const pickupStoreQuery = String(input.pickupStoreQuery ?? input.pickupStoreId ?? '').trim();
 	// Domyślnie SKIP — preferCollection psuje fill redirectem OAuth; odbiór ustaw ręcznie na koncie.
 	const doPreferCollection = input.preferCollection === true;
+	const headless =
+		input.headless !== false &&
+		String(process.env.HEADLESS ?? 'true').toLowerCase() !== 'false';
+	const localMode = input.localMode === true || process.env.CART_FILL_LOCAL === '1';
+
+	async function pushData(record) {
+		if (localMode) return;
+		try {
+			await Actor.pushData(record);
+		} catch {
+			/* Apify dataset niedostępny poza Actorem */
+		}
+	}
 
 	if (!items.length) {
 		throw new Error('cartFill wymaga items: [{ retailerProductId, quantity }]');
@@ -42,7 +55,7 @@ export async function runCartFill(input) {
 	}
 
 	const browser = await chromium.launch({
-		headless: true,
+		headless,
 		args: ['--disable-blink-features=AutomationControlled'],
 	});
 
@@ -360,48 +373,59 @@ export async function runCartFill(input) {
 		});
 	}
 
+	async function dismissCookieBanner() {
+		const btn = page.getByRole('button', {
+			name: /Akceptuję wszystkie|Accept all|Zgadzam się|Allow all/i,
+		});
+		if (await btn.isVisible({ timeout: 3000 }).catch(() => false)) {
+			await btn.click({ timeout: 5000 }).catch(() => {});
+			await sleep(800);
+		}
+		// OneTrust overlay czasem zostaje
+		await page
+			.locator('#onetrust-accept-btn-handler, button.onetrust-close-btn-handler')
+			.first()
+			.click({ timeout: 2000 })
+			.catch(() => {});
+		await page
+			.evaluate(() => {
+				const el = document.querySelector('#onetrust-consent-sdk');
+				if (el) el.remove();
+			})
+			.catch(() => {});
+	}
+
 	async function postApplyQuantity(payload, ctx) {
-		return page.evaluate(
-			async ({ payload: body, token, version, pageViewId, clientRouteId }) => {
-				const headers = {
-					Accept: 'application/json',
-					'Content-Type': 'application/json; charset=utf-8',
-					'X-CSRF-TOKEN': token,
-					'x-csrf-token': token,
-					'ecom-request-source': 'web',
-					'ecom-request-source-version': version,
-				};
-				if (pageViewId) headers['page-view-id'] = pageViewId;
-				if (clientRouteId) headers['client-route-id'] = clientRouteId;
-				const res = await fetch('/api/cart/v1/carts/active/apply-quantity', {
-					method: 'POST',
-					credentials: 'same-origin',
-					headers,
-					body: JSON.stringify(body),
-				});
-				const text = await res.text();
-				let data = null;
-				try {
-					data = text ? JSON.parse(text) : null;
-				} catch {
-					data = { raw: text.slice(0, 500) };
-				}
-				return {
-					status: res.status,
-					ok: res.ok,
-					data,
-					csrfFailure: res.headers.get('ecom-csrf-failure'),
-					sessionType: res.headers.get('ecom-session-type'),
-				};
-			},
-			{
-				payload,
-				token: ctx.token,
-				version: ctx.version,
-				pageViewId: ctx.pageViewId,
-				clientRouteId: ctx.clientRouteId,
-			},
+		// page.request używa jar cookies przeglądarki (pewniejsze niż fetch w evaluate).
+		const headers = {
+			Accept: 'application/json',
+			'Content-Type': 'application/json; charset=utf-8',
+			'X-CSRF-TOKEN': ctx.token,
+			'ecom-request-source': 'web',
+			'ecom-request-source-version': ctx.version,
+			Origin: 'https://zakupy.auchan.pl',
+			Referer: page.url(),
+		};
+		if (ctx.pageViewId) headers['page-view-id'] = ctx.pageViewId;
+		if (ctx.clientRouteId) headers['client-route-id'] = ctx.clientRouteId;
+		const res = await page.request.post(
+			'https://zakupy.auchan.pl/api/cart/v1/carts/active/apply-quantity',
+			{ data: payload, headers },
 		);
+		const text = await res.text();
+		let data = null;
+		try {
+			data = text ? JSON.parse(text) : null;
+		} catch {
+			data = { raw: text.slice(0, 500) };
+		}
+		return {
+			status: res.status(),
+			ok: res.ok(),
+			data,
+			csrfFailure: res.headers()['ecom-csrf-failure'] ?? null,
+			sessionType: res.headers()['ecom-session-type'] ?? null,
+		};
 	}
 
 	async function addViaProductUi(row) {
@@ -412,11 +436,20 @@ export async function runCartFill(input) {
 			waitUntil: 'domcontentloaded',
 			timeout: 60_000,
 		});
-		await sleep(2000);
-		const productLink = page.locator('a[href*="/product"], a[href*="/produk"]').first();
+		await dismissCookieBanner();
+		await sleep(1500);
+		// Unikaj top-nav „produkty-z-tv” — szukaj karty wyniku.
+		const productLink = page
+			.locator(
+				'main a[href*="/product/"], main a[href*="/p/"], [data-testid*="product"] a, a[href*="/shop/product"]',
+			)
+			.first();
 		if (await productLink.isVisible({ timeout: 8000 }).catch(() => false)) {
 			await productLink.click({ timeout: 10_000 });
 			await sleep(2000);
+			await dismissCookieBanner();
+		} else {
+			return { status: 0, ok: false, data: { error: 'Brak wyniku produktu w search' } };
 		}
 		const addBtn = page
 			.getByRole('button', { name: /Dodaj do koszyka|Do koszyka|Dodaj/i })
@@ -543,21 +576,31 @@ export async function runCartFill(input) {
 		});
 	}
 
-	Actor.on('aborting', async () => {
-		log.warning('Aborting cartFill');
-		try {
-			await browser.close();
-		} catch {
-			/* ignore */
-		}
-		await Actor.exit();
-	});
+	if (!localMode) {
+		Actor.on('aborting', async () => {
+			log.warning('Aborting cartFill');
+			try {
+				await browser.close();
+			} catch {
+				/* ignore */
+			}
+			await Actor.exit();
+		});
+	}
 
 	try {
-		log.info('cartFill start', { itemCount: items.length, dryRun, preferCollection: doPreferCollection });
+		log.info('cartFill start', {
+			itemCount: items.length,
+			dryRun,
+			preferCollection: doPreferCollection,
+			localMode,
+			headless,
+		});
 		await warmSession();
+		await dismissCookieBanner();
 		await login();
 		await ensureShopOrigin();
+		await dismissCookieBanner();
 		if (doPreferCollection) {
 			await preferCollection();
 		} else {
@@ -574,7 +617,7 @@ export async function runCartFill(input) {
 					...row,
 					reason: `resolve failed HTTP ${resolved.status}: ${resolved.body ?? ''}`,
 				});
-				await Actor.pushData({
+				await pushData({
 					recordType: 'item_result',
 					status: 'FAILED',
 					retailerProductId: row.retailerProductId,
@@ -585,7 +628,7 @@ export async function runCartFill(input) {
 			}
 			if (resolved.available === false) {
 				failed.push({ ...row, productId: resolved.productId, reason: 'unavailable' });
-				await Actor.pushData({
+				await pushData({
 					recordType: 'item_result',
 					status: 'FAILED',
 					retailerProductId: row.retailerProductId,
@@ -605,7 +648,7 @@ export async function runCartFill(input) {
 					quantity: row.quantity,
 					dryRun: true,
 				});
-				await Actor.pushData({
+				await pushData({
 					recordType: 'item_result',
 					status: 'DRY_RUN',
 					retailerProductId: row.retailerProductId,
@@ -632,7 +675,7 @@ export async function runCartFill(input) {
 						reason: `apply-quantity ${errDetail}`,
 						response: result.data,
 					});
-					await Actor.pushData({
+					await pushData({
 						recordType: 'item_result',
 						status: 'FAILED',
 						retailerProductId: row.retailerProductId,
@@ -650,7 +693,7 @@ export async function runCartFill(input) {
 						name: resolved.name ?? row.name,
 						quantity: row.quantity,
 					});
-					await Actor.pushData({
+					await pushData({
 						recordType: 'item_result',
 						status: 'ADDED',
 						retailerProductId: row.retailerProductId,
@@ -665,6 +708,7 @@ export async function runCartFill(input) {
 
 		const cart = dryRun ? null : await readCart();
 		const summary = {
+			ok: failed.length === 0 && added.length > 0,
 			recordType: 'cart_summary',
 			dryRun,
 			addedCount: added.length,
@@ -674,13 +718,20 @@ export async function runCartFill(input) {
 			cart,
 			note: 'STOP przed płatnością — operator sprawdza koszyk w Auchan i płaci ręcznie (odbiór osobisty).',
 		};
-		await Actor.pushData(summary);
-		await Actor.setValue('CART_FILL_RESULT', summary);
+		await pushData(summary);
+		if (!localMode) {
+			try {
+				await Actor.setValue('CART_FILL_RESULT', summary);
+			} catch {
+				/* ignore */
+			}
+		}
 		log.info('cartFill done', {
 			added: added.length,
 			failed: failed.length,
 			cartItems: cart?.itemCount ?? null,
 		});
+		return summary;
 	} finally {
 		await browser.close();
 	}

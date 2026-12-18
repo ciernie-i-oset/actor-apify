@@ -19,6 +19,7 @@
 	},
 	"scripts": {
 		"start": "node ./src/main.js",
+		"worker": "node ./src/localWorker.js",
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
 		"lint": "eslint",
